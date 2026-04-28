@@ -85,6 +85,11 @@ export function pathStr(p) {
   return style(p, "yellow");
 }
 
+export function dim(s) {
+  // Subtle styling for secondary or annotative text.
+  return style(s, "dim");
+}
+
 // ---- Path helpers ----------------------------------------------------------
 
 export const HOME = os.homedir();

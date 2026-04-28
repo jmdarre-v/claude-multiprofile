@@ -7,6 +7,7 @@
 import { add } from "./commands/add.js";
 import { list } from "./commands/list.js";
 import { remove } from "./commands/remove.js";
+import { repair } from "./commands/repair.js";
 import { status } from "./commands/status.js";
 import { err } from "./util.js";
 
@@ -21,6 +22,8 @@ COMMANDS
   add              Create a new profile (interactive wizard)
   list             List configured profiles
   status           Health-check all configured profiles
+  repair <name>    Re-register a profile launcher with macOS LaunchServices
+                   (fixes Dock icons that stop responding to double-click)
   remove [name]    Remove a profile (interactive if no name given)
   help             Show this help
   version          Show the installed version
@@ -55,7 +58,7 @@ export async function run(argv) {
     return;
   }
 
-  const handlers = { add, list, status, remove };
+  const handlers = { add, list, status, repair, remove };
   const handler = handlers[cmd];
   if (!handler) {
     err(`Unknown command: ${cmd}`);

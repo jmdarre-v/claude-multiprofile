@@ -1,11 +1,12 @@
 // `claude-multiprofile status` - sanity-check what's configured.
 //
-// Walks every profile in the registry and verifies that the things it
-// expects to exist actually exist on disk and in the shell config.
-// Useful after a machine migration, after manually mucking with your
-// .zshrc, or just to confirm a fresh install is healthy.
+// Walks the registry and the detected default install and verifies that
+// the things that should exist actually exist on disk and in the shell
+// config. Useful after a machine migration, after manually mucking with
+// your .zshrc, or just to confirm a fresh install is healthy.
 
 import { getRegistry, registryLocation } from "../registry.js";
+import { detectDefaults } from "../detect.js";
 import {
   detectShell,
   rcPathForShell,
@@ -20,21 +21,42 @@ import {
   tildify,
   fileExists,
   command,
+  dim,
 } from "../util.js";
 
 export async function status() {
   header("Claude profiles status");
 
+  const defaults = detectDefaults();
   const reg = getRegistry();
+  const shell = detectShell();
+  const aliasNames = new Set(readManagedAliases(shell).map((a) => a.name));
+
+  // ---- Default install -----------------------------------------------------
+
+  console.log(`  ${pathStr("default")} ${dim("(existing Claude install, not managed by this tool)")}`);
+  if (defaults.desktop) {
+    console.log(`    ✓ Desktop app:    ${defaults.desktop.appPath}`);
+    console.log(`    ✓ Desktop data:   ${tildify(defaults.desktop.dataDir)}`);
+  } else {
+    console.log("    " + dim("Claude Desktop: not detected (either not installed or never launched)"));
+  }
+  if (defaults.code) {
+    console.log(`    ✓ Code config:    ${tildify(defaults.code.configDir)}`);
+  } else {
+    console.log("    " + dim("Claude Code: not detected (either not installed or never launched)"));
+  }
+  console.log("");
+
+  // ---- Additional profiles -------------------------------------------------
+
   if (reg.profiles.length === 0) {
-    info("No profiles configured.");
+    info("No additional profiles configured.");
     info(`Run ${command("claude-multiprofile add")} to create one.`);
     return;
   }
 
-  const shell = detectShell();
-  const aliasNames = new Set(readManagedAliases(shell).map((a) => a.name));
-
+  console.log(`  ${dim("Additional profiles managed by claude-multiprofile:")}\n`);
   for (const p of reg.profiles) {
     console.log(`  ${pathStr(p.name)} (${p.type})`);
     let issues = 0;

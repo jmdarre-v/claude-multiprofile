@@ -29,11 +29,21 @@ Both work. Both are fiddly to set up and easy to mess up. This tool automates th
 
 ## Install
 
+### From GitHub (recommended for now)
+
 ```bash
-npm install -g claude-multiprofile
+npm install -g github:jmdarre-v/claude-multiprofile
 ```
 
-Requires Node 18 or newer. macOS is required for Claude Desktop profiles. Claude Code profiles work on macOS and Linux.
+This installs the latest commit from the `main` branch. To update, re-run the same command.
+
+### From npm
+
+Not yet published. Will be available as a scoped package (`@jmdarre-v/claude-multiprofile`) once it stabilizes.
+
+### Requirements
+
+Node 18 or newer. macOS is required for Claude Desktop profiles. Claude Code profiles work on macOS and Linux.
 
 ## Quick start
 
@@ -98,6 +108,14 @@ Prints every configured profile with its paths and creation date.
 ### `claude-multiprofile status`
 
 Walks every profile and verifies the directories, .app, and shell aliases still exist. Useful after a machine migration or after manually editing your `.zshrc`.
+
+### `claude-multiprofile repair <name>`
+
+Re-registers a profile's launcher .app with macOS LaunchServices. Use this if the Dock icon stops responding to double-clicks even though the .app bundle is intact and `open path/to/Claude\ Work.app` from the terminal still works.
+
+The underlying cause is a stale LaunchServices cache, which can happen after macOS updates, app moves, or sometimes for no clear reason. The command runs `lsregister -f` on the launcher and touches the bundle to nudge the icon cache. Running it on a healthy profile is harmless.
+
+For Code-only profiles, this command has nothing to repair (there's no .app) and exits cleanly.
 
 ### `claude-multiprofile remove [name]`
 
@@ -183,6 +201,16 @@ rm -rf ~/Library/Application\ Support/Claude-WORK
 ```
 
 Then quit ALL Claude windows (Cmd+Q) and launch the new profile again. It'll start fresh and you can sign in cleanly.
+
+**The launcher icon stopped responding to double-clicks but `open` from terminal still works.**
+
+This is a stale macOS LaunchServices cache. Run:
+
+```bash
+claude-multiprofile repair <profile-name>
+```
+
+The command re-registers the .app with LaunchServices and refreshes the icon cache. If clicking still doesn't work after that, log out and back in to force a full LaunchServices reset.
 
 **The shell alias isn't found.**
 
