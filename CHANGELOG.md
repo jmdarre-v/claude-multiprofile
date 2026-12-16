@@ -3,6 +3,38 @@
 All notable changes to claude-multiprofile. Versions follow semver; the
 project is pre-1.0, so minor breakage may occur between 0.x releases.
 
+## Unreleased
+
+### Added
+
+- **`updater`: keep closed Desktop profiles current in the background**
+  (#34). Requested by @rignaneseleo. A profile's copy of Claude was only
+  rebuilt when the profile was opened, so one you rarely open stayed on an
+  old Claude until you did. `claude-multiprofile updater on` installs an
+  optional per-user LaunchAgent that runs the launch helper with `--sweep`
+  when `/Applications/Claude.app` changes, every 15 minutes, and at login,
+  and updates every copy that is behind and not open. It reuses the
+  launcher's own update and recovery rather than a second copy of them. A
+  profile that is open is never touched: it is marked pending and updated
+  once it is quit. The new copy must pass Claude's code signature check, so
+  one taken while Claude was replacing itself is discarded; a failure is not
+  retried for the same Claude version for an hour; and an update cut off by
+  a restart is undone at login and finished at the next check. Profile
+  data, sign-ins, connectors, colours, bundle identifiers and launchers are
+  not touched. `updater` shows what it did, `updater run` checks now, and
+  `updater off` removes it. Off by default.
+
+### Fixed
+
+- **Two updates of the same copy could run at once.** A launcher click, the
+  new background updater, and `doctor --fix`, `add`, `color`, `rename` and
+  `remove` now take a lock on a profile's copy before changing it, so none
+  of them can delete another's half-made copy. `remove` and `rename` also
+  clear what a cut-off update left beside the copy. A launcher that finds its copy being updated
+  waits for it (up to 30 seconds) and otherwise opens the copy as it is. The
+  launch helper is now version 3; `doctor --fix`, which `upgrade` runs,
+  installs it.
+
 ## 0.1.41 (2026-11-25)
 
 ### Added

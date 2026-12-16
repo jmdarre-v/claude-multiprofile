@@ -2498,3 +2498,541 @@ test("color: recompiling a tinted launcher in place keeps its bundle and its col
   assert.equal(fs.statSync(appPath).ino, inode, "same bundle directory, so the Dock pin survives");
   assert.equal(hasCustomIcon(appPath), true, "the colour survives the recompile");
 });
+
+// ---------------------------------------------------------------------------
+// #34 - the background updater
+// ---------------------------------------------------------------------------
+//
+// The sweep is the launch helper run with --sweep, so these drive the real
+// helper under osascript against stand-in apps, the same way the launcher
+// tests above do. Nothing here touches the real launchd: launchctl is
+// injected.
+
+test("updater: watch paths are each profile's Claude.app and its Info.plist, once each", async () => {
+  const { watchPathsFor } = await import("../src/updater.js");
+  const profiles = [
+    { name: "a", desktop: { claudeAppPath: "/Applications/Claude.app" } },
+    { name: "b", desktop: { claudeAppPath: "/Applications/Claude.app" } },
+    { name: "c", desktop: { claudeAppPath: "/Users/x/Applications/Claude.app" } },
+    { name: "code-only", code: { configDir: "/c" }, desktop: null },
+  ];
+  assert.deepEqual(watchPathsFor(profiles), [
+    "/Applications/Claude.app",
+    "/Applications/Claude.app/Contents/Info.plist",
+    "/Users/x/Applications/Claude.app",
+    "/Users/x/Applications/Claude.app/Contents/Info.plist",
+  ]);
+  // No Desktop profile yet: watch the installed Claude, so adding one later
+  // does not leave the agent watching nothing.
+  assert.deepEqual(watchPathsFor([], "/Applications/Claude.app"), [
+    "/Applications/Claude.app",
+    "/Applications/Claude.app/Contents/Info.plist",
+  ]);
+  assert.deepEqual(watchPathsFor([]), []);
+});
+
+test("updater: the LaunchAgent runs the helper's sweep, and its paths survive XML", async (t) => {
+  const { buildAgentPlist, sweepArguments, AGENT_LABEL, CHECK_INTERVAL_SECONDS } = await import("../src/updater.js");
+  const args = sweepArguments({
+    helperPath: "/Users/o'brien & co/launch.js",
+    registryPath: "/Users/x/.config/claude-multiprofile/profiles.json",
+    clonesDir: "/Users/x/apps <copies>",
+    statusPath: "/Users/x/status.json",
+  });
+  assert.deepEqual(args.slice(0, 5), ["/usr/bin/osascript", "-l", "JavaScript", "/Users/o'brien & co/launch.js", "--sweep"]);
+  const xml = buildAgentPlist({ programArguments: args, watchPaths: ["/Applications/Claude.app"] });
+  assert.match(xml, new RegExp(`<string>${AGENT_LABEL.replace(/\./g, "\\.")}</string>`));
+  assert.match(xml, /o'brien &amp; co/, "ampersands escaped");
+  assert.match(xml, /apps &lt;copies&gt;/, "angle brackets escaped");
+  assert.match(xml, new RegExp(`<integer>${CHECK_INTERVAL_SECONDS}</integer>`), "a periodic fallback");
+  assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/, "runs at login, which recovers after a restart");
+  assert.match(xml, /<string>Background<\/string>/);
+  assert.doesNotMatch(buildAgentPlist({ programArguments: args }), /WatchPaths/, "no empty WatchPaths");
+
+  if (process.platform !== "darwin") {
+    t.skip("plutil is macOS only");
+    return;
+  }
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-agent-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "agent.plist");
+  fs.writeFileSync(file, xml);
+  execFileSync("/usr/bin/plutil", ["-lint", file], { stdio: "pipe" });
+  const json = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { encoding: "utf8" }));
+  assert.deepEqual(json.ProgramArguments, args, "launchd reads back exactly the arguments written");
+  assert.deepEqual(json.WatchPaths, ["/Applications/Claude.app"]);
+});
+
+test("updater: on, off and state go through launchctl and the plist, and nothing else", async () => {
+  const { installAgent, uninstallAgent, agentState, AGENT_LABEL } = await import("../src/updater.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-agent-"));
+  const plistPath = path.join(root, "LaunchAgents", `${AGENT_LABEL}.plist`);
+  const statusPath = path.join(root, "status.json");
+  const calls = [];
+  let loaded = false;
+  const launchctl = (args) => {
+    calls.push(args[0]);
+    if (args[0] === "bootout") { const was = loaded; loaded = false; return { status: was ? 0 : 3, stdout: "", stderr: "" }; }
+    if (args[0] === "bootstrap") { loaded = true; return { status: 0, stdout: "", stderr: "" }; }
+    if (args[0] === "print") return { status: loaded ? 0 : 113, stdout: "", stderr: "" };
+    throw new Error(`unexpected launchctl ${args[0]}`);
+  };
+  let helperWrites = 0;
+  const writeHelper = () => { helperWrites++; };
+
+  assert.deepEqual(agentState({ plistPath, launchctl, expected: "v1" }), { installed: false, loaded: false, current: false });
+  assert.deepEqual(calls, [], "an agent that is not installed is not asked about");
+
+  const clonesDir = path.join(root, "apps");
+  installAgent({ plistPath, launchctl, writeHelper, content: "v1", clonesDir });
+  assert.equal(helperWrites, 1, "the helper it runs is put in place first");
+  assert.deepEqual(calls, ["bootout", "bootstrap"], "unloaded first, so turning it on twice works");
+  assert.equal(fs.readFileSync(plistPath, "utf8"), "v1");
+  assert.equal(fs.readdirSync(path.dirname(plistPath)).length, 1, "no temp file left beside it");
+  assert.deepEqual(agentState({ plistPath, launchctl, expected: "v1" }), { installed: true, loaded: true, current: true });
+  assert.equal(agentState({ plistPath, launchctl, expected: "v2" }).current, false, "a different definition is drift");
+
+  installAgent({ plistPath, launchctl, writeHelper, content: "v2", clonesDir });
+  assert.equal(fs.readFileSync(plistPath, "utf8"), "v2", "on again replaces the definition");
+
+  // launchd refusing it is an error, not a silent success.
+  assert.throws(
+    () => installAgent({ plistPath, writeHelper, content: "v3", clonesDir, launchctl: (a) => (a[0] === "bootstrap" ? { status: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" } : { status: 0 }) }),
+    /could not load[\s\S]*Input\/output error/
+  );
+
+  fs.writeFileSync(statusPath, "{}");
+  calls.length = 0;
+  assert.equal(uninstallAgent({ plistPath, statusPath, launchctl, clonesDir }), true);
+  assert.deepEqual(calls, ["bootout"]);
+  assert.equal(fs.existsSync(plistPath), false);
+  assert.equal(fs.existsSync(statusPath), false, "its status goes with it");
+  assert.equal(uninstallAgent({ plistPath, statusPath, launchctl, clonesDir }), false, "off twice is harmless");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("updater: each sweep outcome reads as a sentence", async () => {
+  const { describeSweepEntry, relativeTime } = await import("../src/updater.js");
+  const now = Date.parse("2026-12-16T12:00:00Z");
+  assert.equal(relativeTime("2026-12-16T11:59:50Z", now), "just now");
+  assert.equal(relativeTime("2026-12-16T11:45:00Z", now), "15 minutes ago");
+  assert.equal(relativeTime("2026-12-16T09:00:00Z", now), "3 hours ago");
+  assert.equal(relativeTime("2026-12-13T12:00:00Z", now), "3 days ago");
+  assert.equal(relativeTime("nonsense", now), "at an unknown time");
+
+  const d = (e) => describeSweepEntry(e, now);
+  assert.equal(d({ state: "current", copy: "2.0" }).level, "ok");
+  assert.match(d({ state: "updated", from: "1.0", copy: "2.0", checkedAt: "2026-12-16T11:45:00Z" }).text, /from Claude 1\.0 to 2\.0 15 minutes ago/);
+  const open = d({ state: "pending", reason: "open", copy: "1.0", source: "2.0", since: "2026-12-16T11:00:00Z" });
+  assert.equal(open.level, "info", "an open profile waiting is normal, not a warning");
+  assert.match(open.text, /until you quit it/);
+  assert.match(d({ state: "pending", reason: "recovered" }).text, /cut off/);
+  const failed = d({ state: "failed", copy: "1.0", source: "2.0", message: "boom", failedAt: "2026-12-16T11:45:00Z" });
+  assert.equal(failed.level, "warn");
+  assert.match(failed.text, /boom/);
+  assert.equal(d(undefined).text, "not checked yet");
+});
+
+test("tryCloneLock: one holder at a time, and a dead holder's lock is taken over", async () => {
+  const { tryCloneLock, cloneLockIsStale, cloneLockPath, LOCK_STALE_MS } = await import("../src/appclone.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-lock-"));
+  const clone = path.join(root, "apps", "Claude w.app");
+
+  const release = tryCloneLock(clone);
+  assert.ok(release, "free, so taken (and the copies folder made if missing)");
+  assert.equal(fs.readFileSync(path.join(cloneLockPath(clone), "pid"), "utf8"), String(process.pid));
+  assert.equal(tryCloneLock(clone), null, "held by a live process, so refused");
+  release();
+  assert.equal(fs.existsSync(cloneLockPath(clone)), false);
+
+  // A holder that died: its pid no longer runs.
+  fs.mkdirSync(cloneLockPath(clone));
+  fs.writeFileSync(path.join(cloneLockPath(clone), "pid"), "4242");
+  const lock = cloneLockPath(clone);
+  assert.equal(cloneLockIsStale(lock, { alive: () => true }), false);
+  assert.equal(cloneLockIsStale(lock, { alive: () => false }), true);
+  assert.equal(cloneLockIsStale(lock, { alive: () => true, now: Date.now() + LOCK_STALE_MS + 1000 }), true, "too old to be a real update, whoever holds it");
+  fs.rmSync(path.join(lock, "pid"));
+  assert.equal(cloneLockIsStale(lock, { alive: () => true }), false, "just made, pid not written yet");
+  assert.equal(cloneLockIsStale(lock, { alive: () => true, now: Date.now() + 60 * 1000 }), true, "never got a pid");
+  assert.equal(cloneLockIsStale(path.join(root, "none.lock")), false, "no lock is not a stale lock");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("ensureColoredClone: refuses to rebuild a copy another process is updating", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-lockclone-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const source = path.join(root, "Source.app");
+  fs.mkdirSync(path.join(source, "Contents"), { recursive: true });
+  fs.writeFileSync(path.join(source, "Contents", "Info.plist"), "<plist/>");
+  // This test process holds the lock, as a launcher or a sweep would.
+  const lock = path.join(home, "Library", "Application Support", "claude-multiprofile", "apps", "Claude w.app.lock");
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { ensureColoredClone } from ${JSON.stringify(path.resolve("src/appclone.js"))};
+    try { ensureColoredClone({ name: "w", claudeAppPath: ${JSON.stringify(source)}, color: null }); console.log("built"); }
+    catch (e) { console.log(e.message); }
+  `], { encoding: "utf8", env: { ...process.env, HOME: home } }).trim();
+  assert.match(out, /being updated right now/);
+  assert.equal(fs.existsSync(path.join(path.dirname(lock), "Claude w.app")), false, "nothing was built");
+  assert.equal(fs.existsSync(lock), true, "and someone else's lock was left alone");
+});
+
+// A sandbox for the sweep: stand-in Claude apps, a registry, a status file and
+// a log, all under one temp folder.
+async function sweepSandbox(t) {
+  const { HELPER_JS } = await import("../src/launchhelper.js");
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-sweep-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const helper = path.join(root, "launch.js");
+  fs.writeFileSync(helper, HELPER_JS);
+  const apps = path.join(root, "apps");
+  fs.mkdirSync(apps);
+  const registry = path.join(root, "profiles.json");
+  const statusFile = path.join(root, "status.json");
+  const logFile = path.join(root, "launch.log");
+
+  const app = (dir, version, { id = "com.anthropic.claudefordesktop", icon = false, signed = false } = {}) => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(dir, "Contents", "Resources"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "Contents", "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${id}</string><key>CFBundleShortVersionString</key><string>${version}</string>` +
+      (signed ? `<key>CFBundleExecutable</key><string>Claude</string>` : "") + `</dict></plist>`);
+    fs.writeFileSync(path.join(dir, "Contents", "Resources", "app.asar"), `build ${version}`);
+    if (icon) {
+      fs.copyFileSync("/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns",
+        path.join(dir, "Contents", "Resources", "icon.icns"));
+    }
+    if (signed) {
+      fs.mkdirSync(path.join(dir, "Contents", "MacOS"), { recursive: true });
+      fs.copyFileSync("/usr/bin/true", path.join(dir, "Contents", "MacOS", "Claude"));
+      execFileSync("/usr/bin/codesign", ["-s", "-", "--force", dir], { stdio: "pipe" });
+    }
+    return dir;
+  };
+  const copyOf = (name) => path.join(apps, `Claude ${name}.app`);
+  const versionOf = (dir) => {
+    const m = fs.readFileSync(path.join(dir, "Contents", "Info.plist"), "utf8").match(/CFBundleShortVersionString<\/key><string>([^<]*)/);
+    return m && m[1];
+  };
+  const profiles = (list) => fs.writeFileSync(registry, JSON.stringify({ version: 1, profiles: list }));
+  const desktop = (name, source, extra = {}) => ({
+    name, type: "desktop", code: null,
+    desktop: { appPath: path.join(root, "launchers", `Claude ${name.toUpperCase()}.app`), dataDir: path.join(root, `Claude-${name}`), claudeAppPath: source, color: null, ...extra },
+  });
+  const sweep = (env = {}) => execFileSync("/usr/bin/osascript", ["-l", "JavaScript", helper, "--sweep", registry, apps, statusFile],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: logFile, ...env } }).trim();
+  const status = () => JSON.parse(fs.readFileSync(statusFile, "utf8"));
+  const log = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "");
+  const leftovers = (name) => [".refreshing", ".previous", ".lock"].filter((s) => fs.existsSync(copyOf(name) + s));
+  return { root, helper, apps, app, copyOf, versionOf, profiles, desktop, sweep, status, log, leftovers };
+}
+
+test("sweep: brings every closed copy that is behind up to its source, and touches nothing else", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { hasCustomIcon } = await import("../src/appclone.js");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0", { icon: true });
+  s.app(s.copyOf("work"), "1.0.0", { icon: true });
+  s.app(s.copyOf("home"), "1.9.0");
+  s.app(s.copyOf("current"), "2.0.0");
+  s.app(s.copyOf("ahead"), "2.1.0");
+  const p = [
+    s.desktop("work", source, { color: "teal" }),
+    s.desktop("home", source),
+    s.desktop("current", source),
+    s.desktop("ahead", source),
+    s.desktop("legacy", source), // pre-v0.1.23: no copy of its own
+    { name: "codeonly", type: "code", code: { configDir: "/c" }, desktop: null },
+  ];
+  s.profiles(p);
+  // Profile data the sweep must never touch.
+  const dataDir = p[0].desktop.dataDir;
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, "config.json"), '{"oauth":"keep me"}');
+  const currentIno = fs.statSync(s.copyOf("current")).ino;
+
+  const out = s.sweep();
+  assert.match(out, /work: updated 1\.0\.0 -> 2\.0\.0/);
+  assert.match(out, /home: updated 1\.9\.0 -> 2\.0\.0/);
+  assert.equal(s.versionOf(s.copyOf("work")), "2.0.0");
+  assert.equal(s.versionOf(s.copyOf("home")), "2.0.0");
+  assert.equal(fs.readFileSync(path.join(s.copyOf("work"), "Contents", "Resources", "app.asar"), "utf8"), "build 2.0.0", "the whole bundle, not just its version");
+  assert.equal(hasCustomIcon(s.copyOf("work")), true, "its colour is put back on the new copy");
+  assert.equal(s.versionOf(s.copyOf("ahead")), "2.1.0", "a copy ahead of its source is never downgraded");
+  assert.equal(fs.statSync(s.copyOf("current")).ino, currentIno, "a current copy is not rebuilt");
+  assert.equal(fs.readFileSync(path.join(dataDir, "config.json"), "utf8"), '{"oauth":"keep me"}', "profile data untouched");
+  for (const n of ["work", "home"]) assert.deepEqual(s.leftovers(n), [], `${n}: nothing left beside the copy`);
+
+  const st = s.status();
+  assert.equal(st.profiles.work.state, "updated");
+  assert.equal(st.profiles.current.state, "current");
+  assert.equal(st.profiles.ahead.state, "current");
+  assert.equal(st.profiles.legacy.state, "no-copy");
+  assert.equal(st.profiles.codeonly, undefined, "Code-only profiles are not Desktop profiles");
+  assert.ok(Date.parse(st.lastRun) > 0);
+  assert.match(s.log(), /Claude WORK: INFO updating the copy from 1\.0\.0 to 2\.0\.0 in the background/, "logged under the profile's own label, as doctor reads it");
+  assert.match(s.log(), /Claude WORK: INFO updated the copy from 1\.0\.0 to 2\.0\.0/);
+
+  // Nothing changed since: the next sweep copies nothing.
+  const before = s.log();
+  const workIno = fs.statSync(s.copyOf("work")).ino;
+  assert.match(s.sweep(), /work: current/);
+  assert.equal(s.log(), before, "a no-op sweep does not even log");
+  assert.equal(fs.statSync(s.copyOf("work")).ino, workIno, "and does not rebuild");
+});
+
+test("sweep: an open copy is left alone and marked pending, then updated once it is quit", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { spawn } = await import("node:child_process");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  s.app(s.copyOf("work"), "1.0.0");
+  s.profiles([s.desktop("work", source)]);
+
+  // A process that looks, to ps, like this copy's Claude running.
+  const proc = spawn("/bin/sleep", ["60"], { argv0: path.join(s.copyOf("work"), "Contents", "MacOS", "Claude"), stdio: "ignore" });
+  t.after(() => proc.kill());
+  await new Promise((r) => setTimeout(r, 300));
+  const ino = fs.statSync(s.copyOf("work")).ino;
+
+  assert.match(s.sweep(), /work: pending \(open\)/);
+  assert.equal(fs.statSync(s.copyOf("work")).ino, ino, "the running copy was not replaced");
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0");
+  const first = s.status().profiles.work;
+  assert.equal(first.state, "pending");
+  assert.equal(first.source, "2.0.0");
+  assert.match(s.log(), /open, so its copy stays on 1\.0\.0 until it is quit; 2\.0\.0 is ready/);
+
+  // Still open at the next check: same pending entry, and no second log line.
+  const logged = s.log();
+  s.sweep();
+  assert.equal(s.status().profiles.work.since, first.since, "pending since the first check");
+  assert.equal(s.log(), logged);
+
+  proc.kill();
+  await new Promise((r) => proc.once("exit", r));
+  assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.0/);
+  assert.equal(s.versionOf(s.copyOf("work")), "2.0.0");
+});
+
+test("sweep: a failed update keeps the old copy, is not retried for the same version, and is for a new one", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript and codesign are macOS only");
+    return;
+  }
+  const s = await sweepSandbox(t);
+  const sourcePath = path.join(s.root, "Claude.app");
+  // Signed, then changed: what a copy taken while Claude replaces itself
+  // looks like. Its version reads fine; only the signature tells.
+  s.app(sourcePath, "2.0.0", { signed: true });
+  fs.writeFileSync(path.join(sourcePath, "Contents", "Resources", "app.asar"), "half-written");
+  s.app(s.copyOf("work"), "1.0.0");
+  s.profiles([s.desktop("work", sourcePath)]);
+
+  assert.match(s.sweep(), /work: failed/);
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0", "the old copy is still there, whole");
+  assert.equal(fs.readFileSync(path.join(s.copyOf("work"), "Contents", "Resources", "app.asar"), "utf8"), "build 1.0.0");
+  assert.deepEqual(s.leftovers("work"), [], "no half-made copy and no lock left behind");
+  const failed = s.status().profiles.work;
+  assert.equal(failed.state, "failed");
+  assert.match(failed.message, /code signature/);
+  assert.match(s.log(), /ERROR could not update the copy from 1\.0\.0 to 2\.0\.0: .*code signature.*; kept 1\.0\.0/);
+
+  // Same source version: not copied again until the hour is up.
+  const attempts = () => (s.log().match(/updating the copy from/g) || []).length;
+  s.sweep();
+  assert.equal(attempts(), 1, "no second copy of the same broken build");
+  assert.equal(s.status().profiles.work.failedAt, failed.failedAt, "the original failure time is kept");
+
+  // A new Claude version is worth trying straight away.
+  s.app(sourcePath, "2.0.1", { signed: true });
+  assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.1/);
+  assert.equal(attempts(), 2);
+});
+
+test("sweep: an update cut off part-way is undone first, and finished at the next check", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  // The worst cut: between the two moves of a swap. No copy at its path, the
+  // previous one beside it, and a half-made new one too.
+  s.app(s.copyOf("work") + ".previous", "1.0.0");
+  fs.mkdirSync(s.copyOf("work") + ".refreshing");
+  s.profiles([s.desktop("work", source)]);
+
+  assert.match(s.sweep(), /work: pending \(recovered\)/);
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0", "the previous copy is back at its path");
+  assert.deepEqual(s.leftovers("work"), []);
+  assert.match(s.log(), /put the previous copy back/);
+
+  assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.0/);
+});
+
+test("sweep and launcher: one update of a copy at a time", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { spawnSync, execFileSync } = await import("node:child_process");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  s.app(s.copyOf("work"), "1.0.0");
+  s.profiles([s.desktop("work", source)]);
+  const lock = s.copyOf("work") + ".lock";
+
+  // Held by a live process (this one): the sweep skips the copy.
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+  assert.match(s.sweep(), /work: busy/);
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0");
+
+  // A launcher click waits for it, briefly here, then opens the copy as it is.
+  execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, "", path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LOCK_WAIT: "0.5" } });
+  assert.match(s.log(), /another update of this copy is still running; opening it as it is/);
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0", "the launcher did not update it either");
+  assert.equal(fs.readFileSync(path.join(lock, "pid"), "utf8"), String(process.pid), "and left the other holder's lock alone");
+
+  // Held by a process that has since died: taken over.
+  const dead = spawnSync("/usr/bin/true").pid;
+  fs.writeFileSync(path.join(lock, "pid"), String(dead));
+  assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.0/);
+  assert.match(s.log(), /left its lock behind; taking it over/);
+  assert.deepEqual(s.leftovers("work"), [], "and released afterwards");
+});
+
+test("sweep: acts only on what this tool made", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  const impostor = s.app(path.join(s.root, "Other.app"), "9.0.0", { id: "com.example.other" });
+  s.app(s.copyOf("work"), "1.0.0");
+  s.app(s.copyOf("odd"), "1.0.0", { id: "com.example.notclaude" });
+  s.profiles([
+    s.desktop("work", impostor), // a source that is not Claude
+    s.desktop("odd", source), // a "copy" that is not Claude
+    { ...s.desktop("x", source), name: "../../escape" }, // a name that is a path
+    { ...s.desktop("y", source), name: "__proto__" },
+  ]);
+  s.sweep();
+  const st = s.status();
+  assert.equal(st.profiles.work.state, "skipped");
+  assert.match(st.profiles.work.message, /is not Claude/);
+  assert.equal(st.profiles.odd.state, "skipped");
+  assert.equal(s.versionOf(s.copyOf("work")), "1.0.0");
+  assert.equal(s.versionOf(s.copyOf("odd")), "1.0.0");
+  assert.deepEqual(st.skipped, ["../../escape", "__proto__"]);
+  assert.equal(Object.keys(st.profiles).length, 2);
+
+  // A missing profile list is reported in the status, not thrown.
+  fs.rmSync(path.join(s.root, "profiles.json"));
+  assert.match(s.sweep(), /^error: no profile list/);
+  assert.match(s.status().error, /no profile list/);
+});
+
+test("launch helper: a launcher's first argument is never mistaken for --sweep", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { execFileSync } = await import("node:child_process");
+  const s = await sweepSandbox(t);
+  const run = (...args) => execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, ...args],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LAUNCH_DRY_RUN: "1" } }).trim();
+  assert.equal(run("--sweep"), "error: missing arguments");
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  const clone = s.app(s.copyOf("w"), "1.0.0");
+  assert.equal(run(clone, source, "", path.join(s.root, "d"), "Claude W", "-a", clone), "not running: would-refresh 1.0.0 -> 2.0.0", "the launcher form still decides as before");
+});
+
+test("cli: updater is a command, listed in the help", () => {
+  const src = fs.readFileSync(path.resolve("src/cli.js"), "utf8");
+  const handlers = src.slice(src.indexOf("const handlers = {"), src.indexOf("};", src.indexOf("const handlers = {")));
+  assert.match(handlers, /\bupdater\b/);
+  assert.match(src, /updater \[on\|off\|run\]/, "listed in the help");
+  assert.match(src, /value: "updater"/, "and in the interactive menu");
+});
+
+test("doctor --undo covers the background updater's LaunchAgent", async () => {
+  const { fixTargets } = await import("../src/snapshot.js");
+  const { AGENT_PLIST } = await import("../src/updater.js");
+  assert.ok(fixTargets({ profiles: [] }).files.includes(AGENT_PLIST));
+});
+
+test("removeClone: takes what a cut-off update left too, and waits out an update in progress", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-rmclone-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const apps = path.join(home, "Library", "Application Support", "claude-multiprofile", "apps");
+  const clone = path.join(apps, "Claude w.app");
+  const remove = (opts) => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { removeClone } from ${JSON.stringify(path.resolve("src/appclone.js"))};
+    try { console.log(String(removeClone("w", ${JSON.stringify(opts)}))); } catch (e) { console.log(e.message); }
+  `], { encoding: "utf8", env: { ...process.env, HOME: home } }).trim();
+
+  for (const x of [clone, clone + ".previous", clone + ".refreshing"]) fs.mkdirSync(x, { recursive: true });
+  assert.equal(remove({}), "true");
+  assert.deepEqual(fs.readdirSync(apps), [], "copy, leftovers and its own lock all gone");
+  assert.equal(remove({}), "false", "nothing left to remove");
+
+  fs.mkdirSync(clone);
+  fs.mkdirSync(clone + ".lock");
+  fs.writeFileSync(path.join(clone + ".lock", "pid"), String(process.pid)); // a live holder
+  assert.match(remove({ timeoutMs: 300 }), /being updated/);
+  assert.equal(fs.existsSync(clone), true, "left in place while another process works on it");
+});
+
+test("updater: turning it off or reloading it waits for an update in progress", async () => {
+  const { waitForUpdatesToFinish } = await import("../src/updater.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-idle-"));
+  assert.equal(waitForUpdatesToFinish({ clonesDir: path.join(root, "none"), timeoutMs: 0 }), true, "no copies folder");
+  assert.equal(waitForUpdatesToFinish({ clonesDir: root, timeoutMs: 0 }), true, "no locks");
+  const lock = path.join(root, "Claude w.app.lock");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid)); // live
+  const t0 = Date.now();
+  assert.equal(waitForUpdatesToFinish({ clonesDir: root, timeoutMs: 300 }), false, "a live update is waited for, up to the limit");
+  assert.ok(Date.now() - t0 >= 250);
+  fs.rmSync(lock, { recursive: true });
+  assert.equal(waitForUpdatesToFinish({ clonesDir: root, timeoutMs: 0 }), true);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("launcher that gives up waiting marks the lock, and the sweep backs off its swap", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { HELPER_JS } = await import("../src/launchhelper.js");
+  // The sweep's pre-swap check, as written in the helper.
+  assert.match(HELPER_JS, /running\(clone\)\.length \|\| exists\(clone \+ '\.lock\/opened'\)/);
+  const { execFileSync } = await import("node:child_process");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  s.app(s.copyOf("work"), "1.0.0");
+  const lock = s.copyOf("work") + ".lock";
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+  execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, "", path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LOCK_WAIT: "0.3" } });
+  assert.equal(fs.existsSync(path.join(lock, "opened")), true, "the holder is told the copy is being opened");
+});

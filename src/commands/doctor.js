@@ -85,6 +85,7 @@ import {
   HELPER_PATH,
   LAUNCH_LOG,
 } from "../launchhelper.js";
+import { agentState, installAgent, readUpdaterStatus, relativeTime } from "../updater.js";
 import { detectShell, rcPathForShell, readManagedAliases } from "../shell.js";
 import {
   HOME,
@@ -767,6 +768,8 @@ function checkAppClones(t, reg, fix) {
   if (desktop.length === 0) return;
 
   step("Per-profile Claude copies");
+  const agentNow = agentState({ reg });
+  const backgroundUpdates = agentNow.installed && agentNow.loaded;
 
   // Profiles created before v0.1.23 have no clone at all, so their launcher
   // still targets the shared Claude.app and must use `open -n`.
@@ -837,6 +840,11 @@ function checkAppClones(t, reg, fix) {
         continue;
       }
 
+      if (managed && backgroundUpdates) {
+        info(`${p.name}: will update from Claude ${v.clone} to ${v.source} in the background, or when you next open it.`);
+        if (open) info("  It is open now, so that happens after you quit it.");
+        continue;
+      }
       if (managed) {
         info(`${p.name}: will update from Claude ${v.clone} to ${v.source} the next time you open it.`);
         if (open) info("  It is open now, so that happens after you quit it and open it again.");
@@ -1089,6 +1097,33 @@ function checkManagedUpdates(t, reg, fix) {
       info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
       t.warnings++;
     }
+  }
+
+  // The optional background updater (#34): off is a choice, not a problem.
+  // On but stale (a new release changed what it runs, or a profile now uses
+  // another Claude.app) or not loaded is drift, which --fix reloads.
+  const agent = agentState({ reg });
+  if (!agent.installed) {
+    info(`Background updater: off. Copies update when each profile is opened (${command("claude-multiprofile updater on")} updates closed ones too).`);
+  } else if (!agent.loaded || !agent.current) {
+    warn(agent.loaded
+      ? "The background updater's settings are out of date."
+      : "The background updater is installed but not running.");
+    if (fix) {
+      try {
+        installAgent({ reg });
+        ok("  Repaired: background updater reloaded with current settings.");
+      } catch (e) {
+        err(`  Could not reload the background updater: ${e.message}`);
+        t.problems++;
+      }
+    } else {
+      info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+      t.warnings++;
+    }
+  } else {
+    const s = readUpdaterStatus();
+    ok(`Background updater: on${s && s.lastRun ? `, last checked ${relativeTime(s.lastRun)}` : ", not run yet"} (${command("claude-multiprofile updater")} for details).`);
   }
 
   for (const p of withCopies) {

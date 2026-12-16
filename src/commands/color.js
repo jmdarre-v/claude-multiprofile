@@ -19,6 +19,7 @@ import {
   cloneIsRunning,
   applyColor,
   removeCustomIcon,
+  waitForCloneLock,
 } from "../appclone.js";
 import { compileApp, launchTargetFor, refreshLauncher } from "../desktop.js";
 import { header, ok, warn, err, info, command, pathStr, fileExists, isMac } from "../util.js";
@@ -107,7 +108,15 @@ export async function color(args) {
   try {
     // Tint from the copy's own icon: it can be a newer Claude than
     // /Applications, and it is the icon on the running window's tile.
-    paint(clone, clone, next);
+    // Under the copy's lock: a launcher or background update in progress
+    // read the old colour, and would otherwise swap in a copy tinted with it.
+    const release = waitForCloneLock(clone);
+    if (!release) throw new Error("its copy of Claude is being updated right now; run this again in a minute");
+    try {
+      paint(clone, clone, next);
+    } finally {
+      release();
+    }
     if (hasLauncher) {
       // Recompile so the launch helper re-tints with the new hue (or none)
       // after the next Claude update. In place: the Dock pin is kept.

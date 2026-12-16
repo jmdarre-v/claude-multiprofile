@@ -236,6 +236,100 @@ export function cloneIsRunning(clonePath, psOutput = psSnapshot()) {
   return runningCopies(clonePath, psOutput).length > 0;
 }
 
+// ---- One update of a copy at a time ------------------------------------------
+//
+// The launcher and the background updater both rebuild copies. Two of them on
+// the same copy would delete each other's half-made folders, so each takes a
+// lock first: a folder beside the copy, made with mkdir, which either creates
+// it or fails, so there is no moment where two processes both hold it. It
+// holds the owner's pid, and a lock whose owner has died, or that is older
+// than any update takes, is taken over rather than blocking for ever.
+//
+// The same protocol is written twice, here for Node (doctor --fix, add,
+// color) and in HELPER_JS (src/launchhelper.js) for the launcher and the
+// sweep. The format is the contract: `<copy>.lock/pid`.
+
+export const LOCK_STALE_MS = 10 * 60 * 1000;
+
+export function cloneLockPath(clonePath) {
+  return clonePath + ".lock";
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it exists, it is just not ours to signal.
+    return e.code === "EPERM";
+  }
+}
+
+export function cloneLockIsStale(lockPath, { now = Date.now(), alive = pidAlive } = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch {
+    return false; // no lock at all is not a stale one
+  }
+  const age = now - stat.mtimeMs;
+  if (age > LOCK_STALE_MS) return true;
+  let pid = NaN;
+  try {
+    pid = parseInt(fs.readFileSync(path.join(lockPath, "pid"), "utf8"), 10);
+  } catch {
+    // Not written yet, or the owner died between mkdir and writing it.
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return age > 30 * 1000;
+  return !alive(pid);
+}
+
+// Returns a release function, or null if another process holds the lock.
+export function tryCloneLock(clonePath) {
+  const lock = cloneLockPath(clonePath);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.mkdirSync(lock);
+    } catch (e) {
+      if (e.code === "ENOENT") {
+        // The copy's folder does not exist yet; nothing else can be updating it.
+        fs.mkdirSync(path.dirname(lock), { recursive: true });
+        continue;
+      }
+      if (e.code !== "EEXIST") throw e;
+      if (attempt === 0 && cloneLockIsStale(lock)) {
+        fs.rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+      return null;
+    }
+    fs.writeFileSync(path.join(lock, "pid"), String(process.pid), "utf8");
+    return () => {
+      try {
+        if (fs.readFileSync(path.join(lock, "pid"), "utf8") === String(process.pid)) {
+          fs.rmSync(lock, { recursive: true, force: true });
+        }
+      } catch {
+        // Already gone; taken over as stale, or cleaned up by hand.
+      }
+    };
+  }
+  return null;
+}
+
+// tryCloneLock, but willing to wait for a holder that is mid-update: a
+// launcher or sweep is done in seconds. For commands that cannot simply skip
+// the copy (remove, rename). Returns a release function, or null on timeout.
+export function waitForCloneLock(clonePath, timeoutMs = 30 * 1000) {
+  const deadline = Date.now() + timeoutMs;
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    const release = tryCloneLock(clonePath);
+    if (release || Date.now() >= deadline) return release;
+    Atomics.wait(nap, 0, 0, 250); // a synchronous sleep; these commands are synchronous
+  }
+}
+
 // True when the copy needs building: missing, or older than its source.
 export function cloneIsStale(clonePath, claudeAppPath) {
   const state = cloneState(clonePath, claudeAppPath);
@@ -261,25 +355,35 @@ export function ensureColoredClone({ name, claudeAppPath, color, force = false }
   }
 
   const clonePath = clonePathFor(name);
-  // Never rebuild a copy that is open: the delete below would pull the app
-  // out from under it. Keeping the current copy is always safe, and the
-  // launcher rebuilds it on the first click after it is quit.
-  const rebuild = (force || cloneIsStale(clonePath, claudeAppPath)) && !cloneIsRunning(clonePath);
-  if (rebuild) {
-    fs.mkdirSync(CLONE_PARENT, { recursive: true });
-    if (fileExists(clonePath)) fs.rmSync(clonePath, { recursive: true, force: true });
-    // -c asks for an APFS clone; fall back to a real copy on other filesystems.
-    try {
-      execFileSync("/bin/cp", ["-Rc", claudeAppPath, clonePath]);
-    } catch {
-      execFileSync("/bin/cp", ["-R", claudeAppPath, clonePath]);
-    }
+  // The launcher or the background updater may be rebuilding this copy right
+  // now; deleting it underneath them would leave neither copy whole.
+  const release = tryCloneLock(clonePath);
+  if (!release) {
+    throw new Error(`the copy at ${tildify(clonePath)} is being updated right now; try again in a minute`);
   }
+  try {
+    // Never rebuild a copy that is open: the delete below would pull the app
+    // out from under it. Keeping the current copy is always safe, and the
+    // launcher rebuilds it on the first click after it is quit.
+    const rebuild = (force || cloneIsStale(clonePath, claudeAppPath)) && !cloneIsRunning(clonePath);
+    if (rebuild) {
+      fs.mkdirSync(CLONE_PARENT, { recursive: true });
+      if (fileExists(clonePath)) fs.rmSync(clonePath, { recursive: true, force: true });
+      // -c asks for an APFS clone; fall back to a real copy on other filesystems.
+      try {
+        execFileSync("/bin/cp", ["-Rc", claudeAppPath, clonePath]);
+      } catch {
+        execFileSync("/bin/cp", ["-R", claudeAppPath, clonePath]);
+      }
+    }
 
-  // Tint from the copy's own icon, not the source's. A copy that updated
-  // itself can be a newer build than /Applications, and its icon is the one
-  // that belongs on its tile.
-  if (color) applyColor(clonePath, clonePath, color);
+    // Tint from the copy's own icon, not the source's. A copy that updated
+    // itself can be a newer build than /Applications, and its icon is the one
+    // that belongs on its tile.
+    if (color) applyColor(clonePath, clonePath, color);
+  } finally {
+    release();
+  }
   return clonePath;
 }
 
@@ -335,10 +439,19 @@ export function removeCustomIcon(appPath) {
   if (r !== "OK") throw new Error(`Could not remove the icon: ${r}`);
 }
 
-export function removeClone(name) {
+// Deletes the copy, and anything a cut-off update left beside it, under the
+// copy's lock so a launcher or sweep cannot be rebuilding it at the time.
+export function removeClone(name, { timeoutMs } = {}) {
   const p = clonePathFor(name);
-  if (!fileExists(p)) return false;
-  fs.rmSync(p, { recursive: true, force: true });
+  const leftovers = [".refreshing", ".previous"].map((s) => p + s);
+  if (!fileExists(p) && !leftovers.some((x) => fileExists(x))) return false;
+  const release = waitForCloneLock(p, timeoutMs);
+  if (!release) throw new Error(`the copy at ${tildify(p)} is being updated; run this again in a minute`);
+  try {
+    for (const x of [p, ...leftovers]) fs.rmSync(x, { recursive: true, force: true });
+  } finally {
+    release();
+  }
   return true;
 }
 

@@ -1,4 +1,5 @@
-// The launch helper: what a profile's launcher runs when you click it.
+// The launch helper: what a profile's launcher runs when you click it, and
+// what the optional background updater runs on a timer (see src/updater.js).
 //
 // Two jobs, both done at the moment you reach for the profile:
 //
@@ -22,6 +23,13 @@
 // The helper must never be the reason Claude does not open. Every failure is
 // logged and falls through to opening the copy as it is, and the launcher
 // itself falls back to its plain `open` line if the helper file is missing.
+//
+// Run with `--sweep` (#34), the same file updates every profile's copy in one
+// go without opening anything. That is the background updater's whole job,
+// and it reuses refresh() and recover() below rather than a second copy of
+// them: one implementation of "build beside, swap, roll back" is one to get
+// right. A copy that is open is never touched; it is left for a later sweep,
+// or for its launcher, once it has been quit.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -29,9 +37,9 @@ import { HOME, fileExists } from "./util.js";
 import { COLORS } from "./appclone.js";
 
 // Bump when HELPER_JS changes, so doctor can tell a stale copy on disk.
-export const HELPER_VERSION = 2;
+export const HELPER_VERSION = 3;
 
-const TOOL_DIR = path.join(HOME, "Library", "Application Support", "claude-multiprofile");
+export const TOOL_DIR = path.join(HOME, "Library", "Application Support", "claude-multiprofile");
 export const HELPER_PATH = path.join(TOOL_DIR, "bin", "launch.js");
 export const LAUNCH_LOG = path.join(TOOL_DIR, "launch.log");
 
@@ -86,13 +94,13 @@ export function recentLaunchLog({ sinceMs = 7 * 24 * 3600 * 1000, levels = null 
 
 // The newest update a launcher started and never finished: an "updating" line
 // with no outcome after it. Only a helper that died part-way leaves one, since
-// both the success and the failure path log a line of their own.
+// the success, failure and postponed paths each log a line of their own.
 export function unfinishedRefresh(label, entries = recentLaunchLog()) {
   let pending = null;
   for (const e of entries) {
     if (e.label !== label) continue;
     if (e.message.startsWith("updating the copy from ")) pending = e;
-    else if (/^(updated the copy|could not update the copy)/.test(e.message)) pending = null;
+    else if (/^(updated the copy|could not update the copy|postponed updating the copy)/.test(e.message)) pending = null;
   }
   return pending;
 }
@@ -108,14 +116,22 @@ export function refreshLeftovers(clonePath) {
 // The open args are passed straight to /usr/bin/open as an array, so no path
 // is ever re-parsed by a shell.
 //
+// argv: --sweep <profiles.json> <copies folder> <status.json>
+// The background updater's form: update every profile's copy that is behind
+// and not open, open nothing, and record what happened in <status.json>.
+// A launcher's first argument is an absolute path, so it can never be this.
+//
 // CMP_LAUNCH_DRY_RUN=1 prints the decision instead of acting.
 // CMP_LAUNCH_ASSUME=reopen|leave answers the wrong-account question without a
-// dialog. Both exist so the decisions can be tested without clicking.
+// dialog. CMP_LOCK_WAIT=<seconds> shortens how long a launcher waits for
+// another update of its copy to finish. All three exist so the decisions can
+// be tested without clicking.
 
 export const HELPER_JS = `// claude-multiprofile launch helper v${HELPER_VERSION}
 // Written by claude-multiprofile; rewritten by \`claude-multiprofile doctor --fix\`.
 // Keeps this profile's copy of Claude current and catches it running on the
-// wrong account. See src/launchhelper.js in the claude-multiprofile repo.
+// wrong account; with --sweep, updates every profile's closed copy in the
+// background. See src/launchhelper.js in the claude-multiprofile repo.
 ObjC.import('Foundation');
 ObjC.import('AppKit');
 ObjC.import('CoreImage');
@@ -126,6 +142,10 @@ var fm = $.NSFileManager.defaultManager;
 var LOG = null; // set in run(): CMP_LAUNCH_LOG (tests) or the tool's own log
 var LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 var label = 'launcher';
+var lastError = '';
+// Same table as COLORS in src/appclone.js, for the sweep, which reads each
+// profile's colour by name from the registry.
+var HUES = ${JSON.stringify(COLORS)};
 
 function env(name) {
   var v = $.NSProcessInfo.processInfo.environment.objectForKey(name);
@@ -177,6 +197,73 @@ function version(appPath) { return plistValue(appPath, 'CFBundleShortVersionStri
 function isClaude(appPath) {
   var id = plistValue(appPath, 'CFBundleIdentifier');
   return id === null || id.indexOf('com.anthropic.') === 0;
+}
+// The sweep acts on paths read from a file rather than ones a launcher was
+// built with, so it wants positive proof, not just the absence of a
+// contradiction.
+function isClaudeStrict(appPath) {
+  var id = plistValue(appPath, 'CFBundleIdentifier');
+  return id !== null && id.indexOf('com.anthropic.') === 0;
+}
+
+// Claude.app is signed, so a copy of it can be checked: a copy taken while
+// Claude was replacing itself fails, where its version number alone might
+// not. An unsigned source (a stand-in in the tests) has nothing to check.
+function checkSignature(source, built) {
+  if (!exists(source + '/Contents/_CodeSignature')) return;
+  try { app.doShellScript('/usr/bin/codesign --verify ' + q(built)); }
+  catch (e) { throw new Error('the copy does not pass its code signature check (was Claude.app being updated?)'); }
+}
+
+// ---- One update of a copy at a time (see tryCloneLock in src/appclone.js)
+var LOCK_STALE_SECONDS = 600;
+function myPid() { return String($.NSProcessInfo.processInfo.processIdentifier); }
+function readText(p) {
+  var s = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
+  return s.isNil() ? null : s.js;
+}
+function lockIsStale(lk) {
+  var attrs = fm.attributesOfItemAtPathError(lk, null);
+  if (attrs.isNil()) return false;
+  var age = -attrs.fileModificationDate.timeIntervalSinceNow;
+  if (age > LOCK_STALE_SECONDS) return true;
+  var pid = parseInt(readText(lk + '/pid') || '', 10);
+  if (!(pid > 0)) return age > 30;
+  try { app.doShellScript('kill -0 ' + pid); return false; }
+  catch (e) { return !/not permitted/i.test(e.message); }
+}
+function takeLock(clone, waitSeconds) {
+  var lk = clone + '.lock';
+  var deadline = Date.now() + waitSeconds * 1000;
+  var tookOver = false, retried = false;
+  for (;;) {
+    if (fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(lk, false, $(), null)) {
+      $(myPid()).writeToFileAtomicallyEncodingError(lk + '/pid', true, $.NSUTF8StringEncoding, null);
+      return true;
+    }
+    // mkdir failed and there is no lock: not contention but a folder that
+    // cannot be written. Waiting would only delay opening Claude.
+    // (Retried once: the holder may have released it in between.)
+    if (!exists(lk)) {
+      if (retried) { log('WARN', 'could not create ' + lk + '; updating without it is unsafe, so not updating'); return false; }
+      retried = true;
+      continue;
+    }
+    if (!tookOver && lockIsStale(lk)) {
+      tookOver = true;
+      log('WARN', 'an earlier update left its lock behind; taking it over');
+      try { app.doShellScript('/bin/rm -rf ' + q(lk)); } catch (e) {}
+      continue;
+    }
+    if (Date.now() >= deadline) return false;
+    delay(0.25);
+  }
+}
+function releaseLock(clone) {
+  var lk = clone + '.lock';
+  if (readText(lk + '/pid') === myPid()) {
+    try { app.doShellScript('/bin/rm -rf ' + q(lk)); } catch (e) {}
+  }
 }
 
 function compare(a, b) {
@@ -266,18 +353,31 @@ function recover(clone) {
 // After an interrupted attempt (see recover), this click opens the copy as it
 // is and the next one updates it, so whatever cut the last attempt short, the
 // profile still opens rather than failing the same way again.
-function refresh(clone, source, hue, interrupted) {
+//
+// background (the sweep) adds two checks a launcher does not need: the new
+// copy must pass Claude's code signature, since nobody is waiting and Claude
+// may be replacing itself right then; and the copy must still be closed at
+// the moment of the swap, since nothing stops someone opening it meanwhile.
+// Callers hold the copy's lock (takeLock).
+function refresh(clone, source, hue, interrupted, background) {
+  lastError = '';
   var have = version(clone), want = version(source);
-  if (!have || !want) { log('WARN', 'could not read versions (copy ' + have + ', source ' + want + '); opening as is'); return 'unknown'; }
+  if (!have || !want) {
+    lastError = 'could not read versions (copy ' + have + ', source ' + want + ')';
+    if (!background) log('WARN', lastError + '; opening as is');
+    return 'unknown';
+  }
   if (compare(have, want) >= 0) return 'current';
   if (env('CMP_LAUNCH_DRY_RUN') === '1') return 'would-refresh ' + have + ' -> ' + want;
   if (interrupted) {
-    log('WARN', 'opening ' + have + ' this time; the update to ' + want + ' happens on the next click');
+    log('WARN', background
+      ? 'left ' + have + ' as it is this time; the update to ' + want + ' happens on the next check'
+      : 'opening ' + have + ' this time; the update to ' + want + ' happens on the next click');
     return 'deferred';
   }
   // Logged before any work, so a process that dies part-way still leaves a
   // line for doctor to find.
-  log('INFO', 'updating the copy from ' + have + ' to ' + want);
+  log('INFO', 'updating the copy from ' + have + ' to ' + want + (background ? ' in the background' : ''));
 
   var tmp = clone + '.refreshing', old = clone + '.previous';
   try {
@@ -285,7 +385,13 @@ function refresh(clone, source, hue, interrupted) {
     try { app.doShellScript('/bin/cp -Rc ' + q(source) + ' ' + q(tmp)); }
     catch (e) { app.doShellScript('/bin/cp -R ' + q(source) + ' ' + q(tmp)); }
     if (version(tmp) !== want) throw new Error('the copy came out as ' + version(tmp) + ', not ' + want);
+    if (background) checkSignature(source, tmp);
     if (hue) tint(tmp, hue);
+    if (background && (running(clone).length || exists(clone + '.lock/opened'))) {
+      app.doShellScript('/bin/rm -rf ' + q(tmp));
+      log('INFO', 'postponed updating the copy from ' + have + ' to ' + want + ': it was opened meanwhile');
+      return 'pending-open';
+    }
     if (exists(old)) app.doShellScript('/bin/rm -rf ' + q(old));
     app.doShellScript('/bin/mv ' + q(clone) + ' ' + q(old));
     try { app.doShellScript('/bin/mv ' + q(tmp) + ' ' + q(clone)); }
@@ -296,7 +402,9 @@ function refresh(clone, source, hue, interrupted) {
     return 'refreshed';
   } catch (e) {
     try { if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp)); } catch (e2) {}
-    log('ERROR', 'could not update the copy from ' + have + ' to ' + want + ': ' + e.message + '; opening ' + have);
+    lastError = e.message;
+    log('ERROR', 'could not update the copy from ' + have + ' to ' + want + ': ' + e.message +
+      (background ? '; kept ' + have : '; opening ' + have));
     return 'failed';
   }
 }
@@ -338,19 +446,163 @@ function open(args) {
   t.waitUntilExit;
 }
 
+// The launcher's update: recover from a cut-off one, then refresh, holding
+// the copy's lock throughout so a background sweep cannot be halfway through
+// the same copy. If one is, wait for it (it takes seconds); if it does not
+// finish in time, open the copy as it is, as every other failure here does.
+function refreshLocked(clone, source, hue) {
+  var wait = parseFloat(env('CMP_LOCK_WAIT'));
+  if (!takeLock(clone, isNaN(wait) ? 30 : wait)) {
+    // Tell the holder this copy is being opened: a background update checks
+    // for this just before its swap, and backs off. ps alone would miss an
+    // app that \`open\` has not started yet.
+    try { $('opened').writeToFileAtomicallyEncodingError(clone + '.lock/opened', true, $.NSUTF8StringEncoding, null); } catch (e) {}
+    log('WARN', 'another update of this copy is still running; opening it as it is');
+    return 'busy';
+  }
+  try {
+    var interrupted = false;
+    try { interrupted = recover(clone); }
+    catch (e) { log('ERROR', 'could not clean up after an earlier update: ' + e.message); }
+    return refresh(clone, source, hue, interrupted, false);
+  } finally {
+    releaseLock(clone);
+  }
+}
+
+// ---- The background updater (--sweep) ---------------------------------------
+//
+// Every Desktop profile in the registry, one at a time. A copy that is current
+// costs two plist reads; only one that is behind (or left half-updated) is
+// locked, recovered and refreshed, exactly as its launcher would. One that is
+// open is left alone and marked pending, and a later sweep picks it up once
+// it has been quit. A failure is not retried for the same Claude version for
+// an hour, so a copy that cannot be updated is not re-copied every check.
+
+var PROFILE_NAME = /^[a-z0-9][a-z0-9-]*$/;
+var RETRY_FAILED_AFTER_MS = 60 * 60 * 1000;
+
+function readJson(p) {
+  var t = readText(p);
+  if (t === null) return null;
+  try { return JSON.parse(t); } catch (e) { return undefined; }
+}
+function writeJson(p, value) {
+  fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(p.replace(/\\/[^\\/]*$/, ''), true, $(), null);
+  $(JSON.stringify(value, null, 2) + '\\n').writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null);
+}
+function merge(a, b) {
+  var o = {}, k;
+  for (k in a) o[k] = a[k];
+  for (k in b) o[k] = b[k];
+  return o;
+}
+
+function sweepOne(p, clonesDir, prev, dry, now) {
+  var name = String(p.name);
+  label = p.desktop.appPath ? String(p.desktop.appPath).replace(/\\/+$/, '').replace(/^.*\\//, '').replace(/\\.app$/, '') : 'Claude ' + name;
+  var clone = clonesDir + '/Claude ' + name + '.app';
+  var source = String(p.desktop.claudeAppPath);
+  var hue = Object.prototype.hasOwnProperty.call(HUES, p.desktop.color) ? String(HUES[p.desktop.color]) : '';
+
+  // Profiles from before v0.1.23 run the shared Claude.app: nothing to update.
+  if (!exists(clone) && !exists(clone + '.previous')) return { state: 'no-copy' };
+  if (!isClaudeStrict(source)) return { state: 'skipped', message: source + ' is not Claude' };
+  var leftovers = exists(clone + '.refreshing') || exists(clone + '.previous');
+  var have = version(clone), want = version(source);
+  var base = { copy: have, source: want };
+  if (!leftovers) {
+    if (!have || !want) return merge(base, { state: 'unknown', message: 'could not read the versions' });
+    if (compare(have, want) >= 0) return merge(base, { state: 'current' });
+  }
+  if (exists(clone) && !isClaudeStrict(clone)) return merge(base, { state: 'skipped', message: clone + ' is not a copy of Claude' });
+  if (!exists(clone) && !isClaudeStrict(clone + '.previous')) return merge(base, { state: 'skipped', message: clone + '.previous is not a copy of Claude' });
+
+  if (running(clone).length) {
+    var wasPending = prev && prev.state === 'pending' && prev.reason === 'open';
+    if (!wasPending) log('INFO', 'open, so its copy stays on ' + have + ' until it is quit; ' + want + ' is ready');
+    return merge(base, { state: 'pending', reason: 'open', since: wasPending && prev.since ? prev.since : now });
+  }
+  if (!leftovers && prev && prev.state === 'failed' && prev.source === want && prev.failedAt &&
+      Date.now() - Date.parse(prev.failedAt) < RETRY_FAILED_AFTER_MS) {
+    return merge(base, { state: 'failed', failedAt: prev.failedAt, message: prev.message });
+  }
+  if (dry) return merge(base, { state: 'would-update' });
+  if (!takeLock(clone, 0)) return merge(base, { state: 'busy', message: 'another update of this copy is running' });
+
+  var r, interrupted = false;
+  try {
+    try { interrupted = recover(clone); }
+    catch (e) { log('ERROR', 'could not clean up after an earlier update: ' + e.message); }
+    r = refresh(clone, source, hue, interrupted, true);
+  } finally {
+    releaseLock(clone);
+  }
+  var after = version(clone);
+  if (r === 'refreshed') return { state: 'updated', from: have, copy: after, source: want };
+  if (r === 'current') return { state: 'current', copy: after, source: want };
+  if (r === 'deferred') return { state: 'pending', reason: 'recovered', copy: after, source: want, since: now };
+  if (r === 'pending-open') return merge(base, { state: 'pending', reason: 'open', since: now });
+  if (r === 'failed') return merge(base, { state: 'failed', failedAt: now, message: lastError });
+  return { state: 'unknown', copy: after, source: want, message: lastError };
+}
+
+function sweep(registryPath, clonesDir, statusPath) {
+  label = 'updater';
+  var dry = env('CMP_LAUNCH_DRY_RUN') === '1';
+  if (!registryPath || !clonesDir || !statusPath) {
+    log('ERROR', 'started without its paths; run claude-multiprofile updater on');
+    return 'error: missing arguments';
+  }
+  var now = new Date().toISOString();
+  var status = { version: 1, helper: ${HELPER_VERSION}, lastRun: now, profiles: {}, skipped: [] };
+  var reg = readJson(registryPath);
+  if (!reg || !(reg.profiles instanceof Array)) {
+    // doctor reports a corrupt registry; a missing one just means no profiles.
+    status.error = reg === null ? 'no profile list at ' + registryPath : 'the profile list at ' + registryPath + ' is not valid JSON';
+    if (!dry) writeJson(statusPath, status);
+    return 'error: ' + status.error;
+  }
+  var prev = readJson(statusPath);
+  var prevProfiles = prev && prev.profiles ? prev.profiles : {};
+  var lines = [];
+  reg.profiles.forEach(function (p) {
+    if (!p || !p.desktop || !p.desktop.claudeAppPath) return;
+    // Names flow into paths. Anything the tool would not have created is
+    // left alone, and never used as a key below.
+    if (typeof p.name !== 'string' || !PROFILE_NAME.test(p.name)) { status.skipped.push(String(p.name)); return; }
+    var r;
+    try { r = sweepOne(p, clonesDir, prevProfiles[p.name], dry, now); }
+    catch (e) { r = { state: 'failed', failedAt: now, message: e.message }; log('ERROR', 'unexpected: ' + e.message); }
+    label = 'updater';
+    r.checkedAt = now;
+    status.profiles[p.name] = r;
+    lines.push(p.name + ': ' + r.state + (r.reason ? ' (' + r.reason + ')' : '') +
+      (r.state === 'updated' ? ' ' + r.from + ' -> ' + r.copy : ''));
+  });
+  if (!dry) {
+    // Another sweep (updater run beside a scheduled one) may have written
+    // since this one read. Its record wins where this one only saw the copy
+    // busy, and a failure it recorded keeps its time, so the retry backoff holds.
+    var latest = readJson(statusPath);
+    var theirs = latest && latest.lastRun !== (prev && prev.lastRun) && latest.profiles ? latest.profiles : {};
+    for (var n in status.profiles) {
+      if (status.profiles[n].state === 'busy' && theirs[n]) status.profiles[n] = theirs[n];
+    }
+    writeJson(statusPath, status);
+  }
+  return lines.length ? lines.join('\\n') : 'no Desktop profiles';
+}
+
 function run(argv) {
+  if (argv[0] === '--sweep') return sweep(argv[1], argv[2], argv[3]);
   var clone = argv[0], source = argv[1], hue = argv[2], dataDir = argv[3];
   label = argv[4] || label;
   var openArgs = argv.slice(5);
   var dry = env('CMP_LAUNCH_DRY_RUN') === '1';
-  var interrupted = false;
-  // First, because a copy cut off between the two moves is not where the
-  // checks below expect it.
-  if (!dry) {
-    try { interrupted = recover(clone); }
-    catch (e) { log('ERROR', 'could not clean up after an earlier update: ' + e.message); }
-  }
 
+  // A copy cut off between the two moves of an update is not at its path, so
+  // it has no Info.plist to contradict this; refreshLocked puts it back.
   if (!isClaude(clone)) {
     log('ERROR', clone + ' is not a copy of Claude (bundle ' + plistValue(clone, 'CFBundleIdentifier') +
       '); not opening it. Run claude-multiprofile doctor --fix');
@@ -385,7 +637,7 @@ function run(argv) {
       }
       log('INFO', 'quit the wrong-account window; reopening on the profile');
     }
-    var r = refresh(clone, source, hue, interrupted);
+    var r = dry ? refresh(clone, source, hue, false, false) : refreshLocked(clone, source, hue);
     if (dry) return 'not running: ' + r;
   } catch (e) {
     log('ERROR', 'unexpected: ' + e.message + '; opening as is');
