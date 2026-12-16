@@ -48,7 +48,7 @@ import {
   defaultAppPathFor,
   dataDirInUse,
 } from "../desktop.js";
-import { clonePathFor, cloneIsRunning } from "../appclone.js";
+import { clonePathFor, cloneIsRunning, waitForCloneLock } from "../appclone.js";
 import { moveUpdateBlock } from "../updates.js";
 import { RESERVED_NAMES, withoutClaudePrefix } from "./add.js";
 import {
@@ -308,7 +308,17 @@ export async function rename(args = []) {
     const newClone = clonePathFor(newName);
     if (fileExists(oldClone) && !fileExists(newClone)) {
       try {
-        fs.renameSync(oldClone, newClone);
+        // Not while a launcher or the background updater is rebuilding it.
+        const release = waitForCloneLock(oldClone);
+        if (!release) throw new Error("it is being updated right now");
+        try {
+          fs.renameSync(oldClone, newClone);
+          // What a cut-off update left under the old name: nothing looks
+          // for it there any more, and the copy it belonged to has moved.
+          for (const x of [".refreshing", ".previous"]) fs.rmSync(oldClone + x, { recursive: true, force: true });
+        } finally {
+          release();
+        }
         if (fileExists(LSREGISTER)) {
           try {
             execFileSync(LSREGISTER, ["-u", oldClone], { stdio: "pipe" });

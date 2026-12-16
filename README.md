@@ -150,6 +150,8 @@ Since v0.1.29, profiles are updated differently:
 
 The launcher's work is done by a small helper at `~/Library/Application Support/claude-multiprofile/bin/launch.js`. It runs with `osascript`, which ships with macOS, because apps started from the Dock do not get your shell's `PATH` and so cannot rely on Node. Its log is `launch.log` in the same folder, and `doctor` reports any errors from it.
 
+**Optionally, closed profiles update in the background.** By default a profile's copy is rebuilt when you open it, so one you rarely open stays on an older Claude until you do. `claude-multiprofile updater on` installs a small per-user LaunchAgent that runs the same helper (`launch.js --sweep`) whenever `/Applications/Claude.app` changes, every 15 minutes as a fallback, and at login. It brings every profile's copy that is behind up to date with the same build-beside-then-swap update the launcher uses, and puts its colour back. A profile that is open is never touched: it is marked pending and updated after you quit it (or by its launcher, the next time you open it, whichever comes first). The new copy has to pass Claude's code signature check, so a copy taken while Claude was still replacing itself is thrown away rather than swapped in, and a failed update is not retried for the same Claude version for an hour. The launcher and the background updater take a lock on a copy before updating it, so they never work on the same copy at once. Profile data, sign-ins, connectors, colours, bundle identifiers and launchers are not touched: only the copy of Claude.app is replaced. `claude-multiprofile updater` shows what it did; `updater off` removes it. See [`updater`](#claude-multiprofile-updater-statusonoffrun).
+
 The launcher waits for the helper to finish before it quits. On macOS 27, about a second after an app quits, macOS force-quits every process that app started, and launchers before v0.1.34 started the helper in the background and quit at once, so an update could be cut off part-way: nothing opened, and a half-made copy was left behind ([#13](https://github.com/jmdarre-v/claude-multiprofile/issues/13)). If an update does get cut off, the helper logs it before starting, the next click puts things back and opens the profile, and the click after that finishes the update; `doctor` reports it, and `doctor --fix` cleans up. Upgrading rebuilds existing launchers in place.
 
 Two things to know:
@@ -309,6 +311,19 @@ claude-multiprofile color work none    # back to the standard icon
 ```
 
 A profile that is open keeps its old tile until you quit it and open it again. Any icon you set by hand on the copy or the launcher is replaced. Profiles created before v0.1.23 have no copy of their own until `doctor --fix` builds one.
+
+### `claude-multiprofile updater [status|on|off|run]`
+
+Shows or changes the optional background updater, which keeps closed Desktop profiles on the same Claude as `/Applications/Claude.app` without opening each one. Off by default. See [How profiles stay up to date](#how-profiles-stay-up-to-date).
+
+```bash
+claude-multiprofile updater          # on or off, when it last checked, and where each profile stands
+claude-multiprofile updater on       # install and start it (safe to repeat)
+claude-multiprofile updater run      # check every profile now, whether it is on or not
+claude-multiprofile updater off      # stop and remove it
+```
+
+It is a LaunchAgent at `~/Library/LaunchAgents/com.claude-multiprofile.background-updater.plist` that runs the launch helper with `osascript`, so it needs neither Node nor a terminal. What it did is in `launch.log`, under each profile's name, beside the launchers' own entries, and the latest outcome per profile is in `updater-status.json`, both in `~/Library/Application Support/claude-multiprofile/`. `doctor` reports whether it is on, and `doctor --fix` reloads it if a new release or a profile's new Claude.app location left it out of date. Before uninstalling claude-multiprofile, run `updater off`; left behind, it keeps updating the profiles' copies, which is harmless but no longer yours to manage from the command line.
 
 ### `claude-multiprofile upgrade [--no-fix]`
 
@@ -514,7 +529,8 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md). Please don't open a p
 
 - `~/Library/Application Support/Claude-{NAME}/`: each Desktop profile's data folder, created new. When you choose to copy MCP connectors (in `add`, or with `extensions`), its `claude_desktop_config.json` gains the ones you picked; connectors it already has, every other key (`preferences` included), and a file that does not parse are left as they are.
 - `~/Library/Application Support/Claude-{NAME}-3p/`: the setting that stops that profile's copy of Claude updating itself. Only written when the folder does not exist, because Claude also keeps third-party inference setups there; never edited if the tool did not create it.
-- `~/Library/Application Support/claude-multiprofile/`: each profile's copy of Claude.app (`apps/`, APFS clones carrying the colour as Finder metadata), the launch helper (`bin/launch.js`) and its log (`launch.log`).
+- `~/Library/Application Support/claude-multiprofile/`: each profile's copy of Claude.app (`apps/`, APFS clones carrying the colour as Finder metadata, with a short-lived `.lock` folder beside a copy while it is being updated), the launch helper (`bin/launch.js`) and its log (`launch.log`), and, with the background updater on, `updater-status.json`.
+- `~/Library/LaunchAgents/com.claude-multiprofile.background-updater.plist`: only after `updater on`, removed by `updater off`.
 - `~/Applications/Claude {NAME}.app`: each profile's launcher, created new, and registered with macOS LaunchServices.
 - `~/.claude-{name}/`: each Code profile's config folder, created with owner-only permissions. When you choose to seed it, the tool copies setup from `~/.claude` from an allowlist, and the `mcpServers` entry of `~/.claude.json` (written with owner-only permissions), including any API keys or tokens in those settings and servers after explicit confirmation, and points paths in plugin manifests and settings at the profile's own copies. It adds cross-profile `permissions.deny` rules to `settings.json`, tracking only the rules it wrote and never removing yours. With GitHub CLI isolation on, `gh/` inside it holds that profile's `gh` login.
 - `~/.zshrc`, `~/.bash_profile` or `~/.config/fish/config.fish`: a delimited managed block of aliases. Lines outside the markers are never touched.

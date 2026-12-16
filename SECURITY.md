@@ -40,7 +40,7 @@ The most serious issues are the ones that break the separation between profiles,
 
 - **One profile receiving another's data:** conversations, prompt history, credentials, MCP server configuration, or GitHub login. For example, before v0.1.31 seeding a new Code profile copied the default account's conversations into it.
 - **The tool writing outside the places listed under [Security notes](README.md#security-notes)**, or following a symlink out of a profile.
-- **Launchers or the launch helper running anything other than Claude.** The helper runs on every Dock click, so anything that lets it be pointed at another program matters.
+- **Launchers or the launch helper running anything other than Claude.** The helper runs on every Dock click, and on a timer with the background updater on, so anything that lets it be pointed at another program, or at a path outside a profile's copy, matters.
 - **Command or AppleScript injection** through profile names or paths. Launchers carry paths through two quoting layers (shell and AppleScript), which is exactly where this kind of bug lives.
 - **Anything that exposes credentials**, including Keychain entries or account identity in `~/.claude.json`.
 - **The npm package containing something that is not in this repository.**
@@ -53,7 +53,8 @@ The most serious issues are the ones that break the separation between profiles,
 
 ## How the tool limits its own reach
 
-- **Network:** it only ever contacts the npm registry, for `upgrade` and for `doctor`'s version check. The launch helper makes no network requests.
+- **Network:** it only ever contacts the npm registry, for `upgrade` and for `doctor`'s version check. The launch helper makes no network requests, and neither does the background updater, which is the same helper.
+- **Background work:** nothing runs in the background unless you turn on `updater`. Its LaunchAgent only replaces each profile's copy of Claude.app with a copy of the Claude.app the profile was built from, only when both carry Anthropic's bundle identifier, never while that copy is open, and only for profile names the tool itself would create. It opens nothing. `updater off` removes it.
 - **Keychain:** it never reads or writes Keychain entries. Claude Code keeps its sign-in there, and the tool leaves it alone.
 - **Your default Claude:** it reads your default `~/.claude`, `~/.claude.json` and Desktop data folder where a feature needs to, and never writes to them.
 - **Destructive steps ask first.** Conversations are only deleted if you tell `remove` to delete a profile's folders, and each of those confirmations defaults to no. `rename` and `remove` refuse while a profile is open. The launch helper only quits a Claude window after you confirm in a dialog.
