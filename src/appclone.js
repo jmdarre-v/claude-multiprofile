@@ -311,6 +311,81 @@ export function hasCustomIcon(appPath) {
   }
 }
 
+// ---- Which colour is it really? ---------------------------------------------
+
+// argv: <custom icon .icns> <Claude's own .icns> <hue>... Prints how far the
+// first is from the second under each rotation: the average difference per
+// colour channel over a grid of points, 0 (the same) to 1.
+const TINTGAP_JS = `
+ObjC.import('AppKit');
+ObjC.import('CoreImage');
+function grid(ci) {
+  var rep = $.NSCIImageRep.imageRepWithCIImage(ci);
+  var img = $.NSImage.alloc.initWithSize(rep.size);
+  img.addRepresentation(rep);
+  var b = $.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);
+  var w = b.pixelsWide, h = b.pixelsHigh, out = [];
+  for (var i = 0; i < 24; i++) for (var j = 0; j < 24; j++) {
+    var c = b.colorAtXY(Math.floor((i + 0.5) * w / 24), Math.floor((j + 0.5) * h / 24)).colorUsingColorSpace($.NSColorSpace.sRGBColorSpace);
+    var a = c.isNil() ? 0 : c.alphaComponent;
+    if (a === 0) out.push(0, 0, 0);
+    else out.push(c.redComponent * a, c.greenComponent * a, c.blueComponent * a);
+  }
+  return out;
+}
+function run(argv) {
+  var ci = argv.slice(0, 2).map(function (p) { return $.CIImage.imageWithData($.NSData.dataWithContentsOfFile(p)); });
+  var shown = grid(ci[0]);
+  return argv.slice(2).map(function (deg) {
+    var f = $.CIFilter.filterWithName('CIHueAdjust');
+    f.setDefaults;
+    f.setValueForKey(ci[1], 'inputImage');
+    f.setValueForKey($.NSNumber.numberWithDouble(parseFloat(deg) * Math.PI / 180), 'inputAngle');
+    var sum = 0;
+    grid(f.valueForKey('outputImage')).forEach(function (v, i) { sum += Math.abs(v - shown[i]); });
+    return sum / shown.length;
+  }).join(' ');
+}`;
+
+// Our own tint reads back as 0.0000; the two closest colours (pink and red)
+// are 0.033 apart. Above this it is not one of our tints. See shownColor.
+const TINT_MATCH = 0.015;
+
+// How far an app's custom icon is from each of our tints, by colour name, or
+// null when it has none or it cannot be read. Read from the icon itself, not
+// through NSWorkspace, which can answer from a cache.
+export function tintGaps(appPath, iconApp = appPath) {
+  const icns = findAppIcns(iconApp);
+  if (!icns || !hasCustomIcon(appPath)) return null;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-hue-"));
+  try {
+    // A resource fork: data offset at byte 0, then a length and the .icns.
+    const fork = fs.readFileSync(path.join(appPath, "Icon\r", "..namedfork", "rsrc"));
+    const at = fork.readUInt32BE(0);
+    const file = path.join(tmp, "i.icns");
+    fs.writeFileSync(file, fork.subarray(at + 4, at + 4 + fork.readUInt32BE(at)));
+    const names = Object.keys(COLORS);
+    const gaps = runJxa(TINTGAP_JS, [file, icns, ...names.map((n) => String(COLORS[n]))]).split(" ").map(Number);
+    if (gaps.length !== names.length || !gaps.every(Number.isFinite)) return null;
+    return Object.fromEntries(names.map((n, i) => [n, gaps[i]]));
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// The colour this tool gave an app, read off its icon, or null. An icon that
+// is none of our tints is the user's own, pasted in Get Info as the README
+// describes: it is null too, so nothing treats it as a wrong colour and
+// removes it. `iconApp` supplies Claude's untinted icon.
+export function shownColor(appPath, iconApp = appPath) {
+  const gaps = tintGaps(appPath, iconApp);
+  if (!gaps) return null;
+  const [name, gap] = Object.entries(gaps).reduce((a, b) => (b[1] < a[1] ? b : a));
+  return gap < TINT_MATCH ? name : null;
+}
+
 export function applyColor(clonePath, claudeAppPath, color) {
   const icns = findAppIcns(claudeAppPath);
   if (!icns) throw new Error("No .icns found inside Claude.app");

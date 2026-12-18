@@ -43,6 +43,7 @@ import {
   launchTargetFor,
   launcherUsesHelper,
   launcherWaitsForHelper,
+  launcherHue,
   copyClaudeIcon,
   findClaudeApp,
   refreshLauncher,
@@ -69,6 +70,10 @@ import {
   repaintClone,
   hasCustomIcon,
   pendingColorPath,
+  shownColor,
+  applyColor,
+  removeCustomIcon,
+  COLORS,
   parseRunningCopies,
   runningCopies,
   cloneIsRunning,
@@ -760,6 +765,46 @@ export function clonesToVersionCheck(profiles, exists = fileExists) {
   );
 }
 
+// A colour change that stopped part-way leaves the launcher on the old colour,
+// and the launcher is what paints the copy after the next Claude update. An
+// icon the user pasted on the launcher is theirs: shownColor does not name it,
+// and the repair below keeps it.
+function checkLauncherColor(t, p, fix) {
+  const { appPath, color } = p.desktop;
+  if (!appPath || !fileExists(appPath)) return;
+  const clone = clonePathFor(p.name);
+  const hue = launcherHue(appPath);
+  const wrongHue = hue !== undefined && hue !== (color ? String(COLORS[color]) : "");
+  const shown = shownColor(appPath, clone);
+  if (!wrongHue && (!shown || shown === (color || null))) return;
+
+  warn(`${p.name}: set to ${color || "no colour"}, but its launcher still has another colour.`);
+  if (!fix) {
+    info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+    t.warnings++;
+    return;
+  }
+  try {
+    compileApp({
+      name: p.name,
+      dataDir: p.desktop.dataDir,
+      appPath,
+      ...launchTargetFor(p.name, p.desktop),
+      codeConfigDir: p.code ? p.code.configDir : undefined,
+      ghConfigDir: p.code ? p.code.ghConfigDir || undefined : undefined,
+    });
+    if (shown || !hasCustomIcon(appPath)) {
+      if (color) applyColor(appPath, clone, color);
+      else removeCustomIcon(appPath);
+    }
+    refreshLauncher(appPath);
+    ok(`  Repaired: its launcher is now ${color || "the standard icon"}.`);
+  } catch (e) {
+    err(`  Could not change the launcher's colour: ${e.message}`);
+    t.problems++;
+  }
+}
+
 function checkAppClones(t, reg, fix) {
   if (!isMac()) return;
   // Every Desktop profile wants its own clone now, not just coloured ones:
@@ -809,6 +854,10 @@ function checkAppClones(t, reg, fix) {
     const clone = clonePathFor(p.name);
     const v = cloneVersions(clone, p.desktop.claudeAppPath);
     const state = cloneState(clone, p.desktop.claudeAppPath);
+
+    // First, as a copy that is behind is painted by its launcher on the next
+    // click.
+    checkLauncherColor(t, p, fix);
 
     // Behind its source: rebuilding is an upgrade, and re-tints on the way.
     if (state === "behind") {
@@ -868,6 +917,31 @@ function checkAppClones(t, reg, fix) {
     if (fileExists(pendingColorPath(clone))) {
       info(`${p.name}: will change to ${p.desktop.color || "the standard icon"} the next time you open it.`);
       if (cloneIsRunning(clone)) info("  It is open now, so quit it and open it again from its launcher.");
+      continue;
+    }
+
+    // Some other colour than the one set: a change that did not take.
+    const want = p.desktop.color || null;
+    const shown = shownColor(clone);
+    if (shown && shown !== want) {
+      warn(`${p.name}: set to ${want || "no colour"}, but its copy of Claude is still ${shown}.`);
+      if (!fix) {
+        info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+        t.warnings++;
+        continue;
+      }
+      try {
+        if (repaintClone(clone, want) === "open") {
+          info("  It is open now. Its launcher changes the colour the next time you open it.");
+          t.warnings++;
+        } else {
+          refreshLauncher(clone);
+          ok(`  Repaired: now ${want || "the standard icon"}. The Dock shows it from the next launch.`);
+        }
+      } catch (e) {
+        err(`  Could not change the colour: ${e.message}`);
+        t.problems++;
+      }
       continue;
     }
 

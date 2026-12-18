@@ -2668,3 +2668,128 @@ test("launch helper: applies a colour asked for while the copy was open, and one
   click("");
   assert.equal(hasCustomIcon(clone), false);
 });
+
+test("shownColor: names the colour an app really shows, for all eight", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("CoreImage and NSWorkspace are macOS only");
+    return;
+  }
+  const { applyColor, shownColor, COLORS } = await import("../src/appclone.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-shown-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const app = fakeBundle(root, "Copy");
+  // A coloured icon: hue means nothing on the grey generic one.
+  fs.copyFileSync("/System/Library/CoreServices/Finder.app/Contents/Resources/Finder.icns",
+    path.join(app, "Contents", "Resources", "icon.icns"));
+  assert.equal(shownColor(app), null, "no custom icon, nothing to name");
+  for (const c of Object.keys(COLORS)) {
+    applyColor(app, app, c);
+    assert.equal(shownColor(app), c);
+  }
+});
+
+test("launcherHue: reads back the colour a launcher will paint with", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osacompile is macOS only");
+    return;
+  }
+  const { buildLaunchAppleScript, launcherHue } = await import("../src/desktop.js");
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-hue-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const hue of ["160", ""]) {
+    const helper = { path: "/Users/x/Library/Application Support/claude-multiprofile/bin/launch.js", source: "/Applications/Claude.app", hue, label: "Claude W" };
+    const src = path.join(root, "l.applescript");
+    const app = path.join(root, `L${hue}.app`);
+    fs.writeFileSync(src, buildLaunchAppleScript("/d", "/x/Claude w.app", null, null, true, helper));
+    execFileSync("/usr/bin/osacompile", ["-o", app, src], { stdio: "pipe" });
+    assert.equal(launcherHue(app), hue);
+  }
+});
+
+test("doctor: finds a copy or launcher in another colour than the one set, --fix corrects it, and a pasted icon is left alone", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("compiles real launchers with osacompile");
+    return;
+  }
+  const { applyColor, hasCustomIcon, shownColor, COLORS } = await import("../src/appclone.js");
+  const { launcherHue } = await import("../src/desktop.js");
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-doccolor-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const cfg = path.join(root, "config");
+  const appSupport = path.join(home, "Library", "Application Support");
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: cfg, NO_COLOR: "1" };
+  const claude = (dir, version) => {
+    fs.mkdirSync(path.join(dir, "Contents", "Resources"), { recursive: true });
+    fs.copyFileSync("/System/Library/CoreServices/Finder.app/Contents/Resources/Finder.icns", path.join(dir, "Contents", "Resources", "icon.icns"));
+    fs.writeFileSync(path.join(dir, "Contents", "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>`);
+  };
+  const source = path.join(root, "Source.app");
+  claude(source, "2.0.0");
+  // The user's own picture, as pasted in Get Info (README).
+  const pasted = fs.readdirSync("/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources").includes("ToolbarCustomizeIcon.icns")
+    ? "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/ToolbarCustomizeIcon.icns"
+    : "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericFolderIcon.icns";
+  const paste = (app) => execFileSync("/usr/bin/osascript", ["-l", "JavaScript", "-e",
+    "ObjC.import('AppKit'); function run(a) { return $.NSWorkspace.sharedWorkspace.setIconForFileOptions($.NSImage.alloc.initWithContentsOfFile(a[0]), a[1], 0) }", pasted, app]);
+
+  const profiles = [];
+  // set: the saved colour. copy, icon: what each really shows. hue: what the
+  // launcher was compiled with.
+  const add = (name, { set, copy = set, hue = set, icon = hue, version = "2.0.0" }) => {
+    const clone = path.join(appSupport, "claude-multiprofile", "apps", `Claude ${name}.app`);
+    claude(clone, version);
+    const dataDir = path.join(appSupport, `Claude-${name.toUpperCase()}`);
+    fs.mkdirSync(dataDir, { recursive: true });
+    const appPath = path.join(home, "Applications", `Claude ${name.toUpperCase()}.app`);
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import { compileApp } from ${JSON.stringify(path.resolve("src/desktop.js"))};
+      compileApp(${JSON.stringify({ name, dataDir, appPath, claudeAppPath: clone, dedicatedBundle: true, sourceAppPath: source, color: hue })});
+    `], { env });
+    for (const [app, colour] of [[clone, copy], [appPath, icon]]) {
+      if (colour === "pasted") paste(app);
+      else if (colour) applyColor(app, clone, colour);
+    }
+    profiles.push({ name, type: "desktop", code: null, desktop: { dataDir, appPath, claudeAppPath: source, color: set } });
+    return { clone, appPath };
+  };
+  const copy = add("copy", { set: "teal", copy: "pink" });
+  const plain = add("plain", { set: null, copy: "pink" });
+  const launcher = add("launcher", { set: "teal", hue: "pink" });
+  const behind = add("behind", { set: "teal", hue: "pink", version: "1.0.0" });
+  const pastedOn = add("pasted", { set: null, icon: "pasted" });
+  const pastedHue = add("pastedhue", { set: "teal", hue: "pink", icon: "pasted" });
+  fs.mkdirSync(path.join(cfg, "claude-multiprofile"), { recursive: true });
+  fs.writeFileSync(path.join(cfg, "claude-multiprofile", "profiles.json"), JSON.stringify({ version: 1, profiles }));
+
+  const doctor = (...args) => {
+    // It exits non-zero on unrelated findings in a bare sandbox.
+    const out = spawnSync(process.execPath, [path.resolve("bin/claude-multiprofile.js"), "doctor", ...args], { encoding: "utf8", env, timeout: 120_000 }).stdout;
+    return out.slice(out.indexOf("Per-profile Claude copies"), out.indexOf("Profile updates"));
+  };
+
+  const found = doctor();
+  assert.match(found, /⚠ copy: set to teal, but its copy of Claude is still pink/);
+  assert.match(found, /⚠ plain: set to no colour, but its copy of Claude is still pink/);
+  assert.match(found, /⚠ launcher: set to teal, but its launcher still has another colour/);
+  assert.match(found, /⚠ behind: set to teal, but its launcher/, "checked before the launcher repaints the copy with it");
+  assert.doesNotMatch(found, /⚠ pasted:/, "your own icon is not a wrong colour");
+  assert.equal(shownColor(copy.clone), "pink", "without --fix nothing changes");
+  assert.equal(launcherHue(launcher.appPath), String(COLORS.pink));
+
+  const ownIcon = (app) => fs.readFileSync(path.join(app, "Icon\r", "..namedfork", "rsrc"));
+  const before = [pastedOn, pastedHue].map((p) => ownIcon(p.appPath));
+  doctor("--fix");
+  assert.equal(shownColor(copy.clone), "teal");
+  assert.equal(hasCustomIcon(plain.clone), false);
+  for (const p of [launcher, behind]) {
+    assert.equal(launcherHue(p.appPath), String(COLORS.teal));
+    assert.equal(shownColor(p.appPath, p.clone), "teal");
+  }
+  assert.equal(launcherHue(pastedHue.appPath), String(COLORS.teal));
+  [pastedOn, pastedHue].forEach((p, i) => assert.ok(before[i].equals(ownIcon(p.appPath)), "a pasted icon stays"));
+  assert.doesNotMatch(doctor(), /⚠/, "nothing left to report");
+});

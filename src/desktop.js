@@ -312,6 +312,14 @@ export function launcherWaitsForHelper(appPath) {
   return !/2>&1 & else /.test(src);
 }
 
+// The hue a launcher hands the helper ("" for no colour), which is what the
+// profile is painted with next time. undefined when it uses no helper.
+export function launcherHue(appPath) {
+  const src = readLauncherScript(appPath);
+  const m = src && src.match(/launch\.js' '.*?\.app' '.*?\.app' '(\d*)' /);
+  return m ? m[1] : undefined;
+}
+
 // Wrap a value in shell single quotes, escaping embedded apostrophes the POSIX
 // way (close quote, escaped quote, reopen).
 function shellQuote(s) {

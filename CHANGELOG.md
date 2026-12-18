@@ -3,7 +3,7 @@
 All notable changes to claude-multiprofile. Versions follow semver; the
 project is pre-1.0, so minor breakage may occur between 0.x releases.
 
-## Unreleased
+## 0.1.43 (2026-12-18)
 
 ### Fixed
 
@@ -12,6 +12,10 @@ project is pre-1.0, so minor breakage may occur between 0.x releases.
   has been opened, and `color` edited it in place. It now tints a fresh copy
   and swaps that in. If the profile is open, its launcher makes the change the
   next time you open it, and `doctor` says the change is waiting.
+- **`doctor` notices a colour that did not change.** It only checked that a
+  profile had some colour. It now compares the colour on the copy and on the
+  launcher with the one you set, and `--fix` corrects either. An icon you
+  pasted on yourself is left alone.
 
 ## 0.1.42 (2026-12-18)
 
