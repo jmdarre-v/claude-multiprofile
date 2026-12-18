@@ -33,7 +33,7 @@ import { HOME, fileExists } from "./util.js";
 import { COLORS } from "./appclone.js";
 
 // Bump when HELPER_JS changes, so doctor can tell a stale copy on disk.
-export const HELPER_VERSION = 3;
+export const HELPER_VERSION = 4;
 
 const TOOL_DIR = path.join(HOME, "Library", "Application Support", "claude-multiprofile");
 export const HELPER_PATH = path.join(TOOL_DIR, "bin", "launch.js");
@@ -252,6 +252,8 @@ function replace(clone, from, want, hue) {
     catch (e) { app.doShellScript('/bin/cp -R ' + q(from) + ' ' + q(tmp)); }
     if (version(tmp) !== want) throw new Error('the copy came out as ' + version(tmp) + ', not ' + want);
     if (hue) tint(tmp, hue);
+    // A nil image takes the old colour off.
+    else if (exists(tmp + '/Icon\\r')) $.NSWorkspace.sharedWorkspace.setIconForFileOptions($(), tmp, 0);
     if (exists(old)) app.doShellScript('/bin/rm -rf ' + q(old));
     app.doShellScript('/bin/mv ' + q(clone) + ' ' + q(old));
     try { app.doShellScript('/bin/mv ' + q(tmp) + ' ' + q(clone)); }
@@ -260,24 +262,28 @@ function replace(clone, from, want, hue) {
     try { if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp)); } catch (e2) {}
     throw e;
   }
+  // It carries the launcher's colour now, so a waiting change is done.
+  try { app.doShellScript('/bin/rm -f ' + q(clone + '.recolor')); } catch (e) {}
   // The new copy is in place; a leftover is not a failure. recover() retries.
   try { app.doShellScript('/bin/rm -rf ' + q(old)); }
   catch (e) { log('WARN', 'could not remove the previous copy: ' + e.message); }
   try { app.doShellScript(q(LSREGISTER) + ' -f ' + q(clone)); } catch (e) {}
 }
 
-// Put the colour back when an update the copy ran on itself dropped it. Only
-// for a copy that is not open: the Dock reads the icon when the app starts.
-// Never in place: after a self-update macOS (App Management) lets only Claude
-// write inside that bundle, so setting an icon on it is refused. A copy of it
-// is ours to tint. It is copied from itself, as it may be newer than the source.
+// Put the colour back when an update the copy ran on itself dropped it, or
+// apply one that \`color\` was asked for while the copy was open. Only for a copy
+// that is not open: the Dock reads the icon when the app starts. Never in
+// place: once a copy has been opened, macOS (App Management) refuses writes
+// inside the bundle. A copy of it is ours to tint. It is copied from itself,
+// as it may be newer than the source.
 function restoreTint(clone, hue) {
-  if (!hue || !exists(clone) || exists(clone + '/Icon\\r')) return;
+  var asked = exists(clone + '.recolor');
+  if (!exists(clone) || (!asked && (!hue || exists(clone + '/Icon\\r')))) return;
   try {
     replace(clone, clone, version(clone), hue);
-    log('INFO', 'put the colour back; an update had removed it');
+    log('INFO', asked ? 'changed the colour, as asked while it was open' : 'put the colour back; an update had removed it');
   } catch (e) {
-    log('WARN', 'could not put the colour back: ' + e.message);
+    log('WARN', 'could not set the colour: ' + e.message);
   }
 }
 

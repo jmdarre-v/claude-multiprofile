@@ -16,7 +16,7 @@ import {
   COLORS,
   isColor,
   clonePathFor,
-  cloneIsRunning,
+  repaintClone,
   applyColor,
   removeCustomIcon,
 } from "../appclone.js";
@@ -104,10 +104,13 @@ export async function color(args) {
 
   const appPath = profile.desktop.appPath;
   const hasLauncher = appPath && fileExists(appPath);
+  let state;
   try {
     // Tint from the copy's own icon: it can be a newer Claude than
     // /Applications, and it is the icon on the running window's tile.
-    paint(clone, clone, next);
+    // Never in place: macOS refuses that once the copy has been opened.
+    state = repaintClone(clone, next);
+    if (state === "done") refreshLauncher(clone);
     if (hasLauncher) {
       // Recompile so the launch helper re-tints with the new hue (or none)
       // after the next Claude update. In place: the Dock pin is kept.
@@ -132,8 +135,8 @@ export async function color(args) {
     warn("Its launcher is missing, so only the copy changed.");
     info(`Check with ${command("claude-multiprofile doctor")}.`);
   }
-  if (cloneIsRunning(clone)) {
-    info(`${profile.name} is open: the new colour appears after you quit it and open it again.`);
+  if (state === "open") {
+    info(`${profile.name} is open: the new colour appears after you quit it and open it again from its launcher.`);
   } else {
     info("The Dock shows it from the next launch.");
   }

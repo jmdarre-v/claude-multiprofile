@@ -48,7 +48,7 @@ import {
   defaultAppPathFor,
   dataDirInUse,
 } from "../desktop.js";
-import { clonePathFor, cloneIsRunning } from "../appclone.js";
+import { clonePathFor, cloneIsRunning, pendingColorPath } from "../appclone.js";
 import { moveUpdateBlock } from "../updates.js";
 import { RESERVED_NAMES, withoutClaudePrefix } from "./add.js";
 import {
@@ -309,6 +309,7 @@ export async function rename(args = []) {
     if (fileExists(oldClone) && !fileExists(newClone)) {
       try {
         fs.renameSync(oldClone, newClone);
+        if (fileExists(pendingColorPath(oldClone))) fs.renameSync(pendingColorPath(oldClone), pendingColorPath(newClone));
         if (fileExists(LSREGISTER)) {
           try {
             execFileSync(LSREGISTER, ["-u", oldClone], { stdio: "pipe" });

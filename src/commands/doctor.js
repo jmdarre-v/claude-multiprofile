@@ -66,8 +66,9 @@ import {
   cloneState,
   cloneVersions,
   ensureColoredClone,
-  restoreColor,
+  repaintClone,
   hasCustomIcon,
+  pendingColorPath,
   parseRunningCopies,
   runningCopies,
   cloneIsRunning,
@@ -863,6 +864,13 @@ function checkAppClones(t, reg, fix) {
       info("  installed app would be a downgrade.");
     }
 
+    // `color` was run while the profile was open. Its launcher applies it.
+    if (fileExists(pendingColorPath(clone))) {
+      info(`${p.name}: will change to ${p.desktop.color || "the standard icon"} the next time you open it.`);
+      if (cloneIsRunning(clone)) info("  It is open now, so quit it and open it again from its launcher.");
+      continue;
+    }
+
     // An uncoloured copy has no tint to lose, so the version was the check.
     if (!p.desktop.color) {
       ok(`${p.name}: Claude ${dim(v.clone || "")}`);
@@ -881,7 +889,7 @@ function checkAppClones(t, reg, fix) {
     if (fix) {
       try {
         // From the copy itself, not the source: it may be the newer build.
-        if (restoreColor(clone, p.desktop.color) === "open") {
+        if (repaintClone(clone, p.desktop.color) === "open") {
           info("  It is open now. Its launcher puts the colour back the next time you open it.");
           t.warnings++;
         } else {

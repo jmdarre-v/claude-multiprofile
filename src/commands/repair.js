@@ -20,7 +20,7 @@
 import { execFileSync } from "node:child_process";
 import { select } from "@inquirer/prompts";
 import { findProfile, getRegistry } from "../registry.js";
-import { clonePathFor, runningCopies, hasCustomIcon, restoreColor } from "../appclone.js";
+import { clonePathFor, runningCopies, hasCustomIcon, repaintClone } from "../appclone.js";
 import { dockPinnedPaths, repointDockTiles, DOCK_BACKUP } from "../dock.js";
 import {
   setBundleId,
@@ -217,7 +217,7 @@ export async function repair(args) {
     }
     if (profile.desktop.color && !hasCustomIcon(copyPath)) {
       try {
-        if (restoreColor(copyPath, profile.desktop.color) === "open") {
+        if (repaintClone(copyPath, profile.desktop.color) === "open") {
           info("Its colour is gone, and it is open now. The launcher puts the colour back the next time you open it.");
         } else {
           ok(`Put the ${profile.desktop.color} colour back. The Dock shows it from the next launch.`);

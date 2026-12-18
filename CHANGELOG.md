@@ -3,6 +3,16 @@
 All notable changes to claude-multiprofile. Versions follow semver; the
 project is pre-1.0, so minor breakage may occur between 0.x releases.
 
+## Unreleased
+
+### Fixed
+
+- **`color` failed with "set-failed" on a profile that had been opened, and
+  took its colour off.** macOS refuses changes inside a copy of Claude once it
+  has been opened, and `color` edited it in place. It now tints a fresh copy
+  and swaps that in. If the profile is open, its launcher makes the change the
+  next time you open it, and `doctor` says the change is waiting.
+
 ## 0.1.42 (2026-12-18)
 
 ### Fixed

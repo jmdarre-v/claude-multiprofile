@@ -2594,18 +2594,77 @@ test("launch helper: puts back a colour that a self-update removed, though the v
   assert.equal(fs.readFileSync(logFile, "utf8").match(/put the colour back/g).length, 1, "only when it is missing");
 });
 
-test("restoreColor: tints a fresh copy and swaps it in, leaving nothing behind", async (t) => {
+test("repaintClone: tints a fresh copy and swaps it in, leaving nothing behind", async (t) => {
   if (process.platform !== "darwin") {
     t.skip("CoreImage and NSWorkspace are macOS only");
     return;
   }
-  const { restoreColor, hasCustomIcon } = await import("../src/appclone.js");
+  const { repaintClone, hasCustomIcon } = await import("../src/appclone.js");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-restore-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const clone = fakeBundle(root, "Copy");
   const inode = fs.statSync(clone).ino;
-  assert.equal(restoreColor(clone, "blue"), "done");
+  assert.equal(repaintClone(clone, "blue"), "done");
   assert.equal(hasCustomIcon(clone), true);
   assert.notEqual(fs.statSync(clone).ino, inode);
   assert.deepEqual(fs.readdirSync(root), ["Copy.app"]);
+});
+
+// Stands in for App Management: nothing may be created inside the bundle, but
+// the bundle itself can still be moved and copied.
+async function protect(app) {
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("/bin/chmod", ["+a", "everyone deny add_file", app]);
+}
+
+test("repaintClone: changes and removes the colour of a copy macOS will not let us edit", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("CoreImage and NSWorkspace are macOS only");
+    return;
+  }
+  const { repaintClone, applyColor, hasCustomIcon } = await import("../src/appclone.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-protected-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const clone = fakeBundle(root, "Copy");
+  await protect(clone);
+  assert.throws(() => applyColor(clone, clone, "teal"), /set-failed/, "in place is refused, as on a real copy");
+  assert.equal(repaintClone(clone, "teal"), "done");
+  assert.equal(hasCustomIcon(clone), true);
+  await protect(clone);
+  assert.equal(repaintClone(clone, null), "done");
+  assert.equal(hasCustomIcon(clone), false);
+});
+
+test("launch helper: applies a colour asked for while the copy was open, and one taken off", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { HELPER_JS } = await import("../src/launchhelper.js");
+  const { hasCustomIcon, pendingColorPath } = await import("../src/appclone.js");
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-helper-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const helper = path.join(root, "launch.js");
+  fs.writeFileSync(helper, HELPER_JS);
+  const clone = fakeBundle(root, "Copy");
+  fs.writeFileSync(path.join(clone, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>2.0</string></dict></plist>`);
+  const click = (hue) =>
+    execFileSync("/usr/bin/osascript", ["-l", "JavaScript", helper, clone, clone, hue, path.join(root, "data"), "Claude T", "-Ra", clone], {
+      env: { ...process.env, CMP_LAUNCH_LOG: path.join(root, "launch.log") }, stdio: ["ignore", "pipe", "ignore"],
+    });
+  const icon = () => execFileSync("/usr/bin/xattr", ["-px", "com.apple.ResourceFork", path.join(clone, "Icon\r")], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  click("210");
+  const blue = icon();
+  click("160");
+  assert.equal(icon(), blue, "an icon that is there is left alone unless a change was asked for");
+  await protect(clone);
+  fs.writeFileSync(pendingColorPath(clone), "");
+  click("160");
+  assert.notEqual(icon(), blue);
+  assert.equal(fs.existsSync(pendingColorPath(clone)), false);
+  fs.writeFileSync(pendingColorPath(clone), "");
+  click("");
+  assert.equal(hasCustomIcon(clone), false);
 });

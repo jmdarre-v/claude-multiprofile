@@ -279,7 +279,8 @@ export function ensureColoredClone({ name, claudeAppPath, color, force = false }
   // Tint from the copy's own icon, not the source's. A copy that updated
   // itself can be a newer build than /Applications, and its icon is the one
   // that belongs on its tile.
-  if (color) applyColor(clonePath, clonePath, color);
+  if (color && rebuild) applyColor(clonePath, clonePath, color);
+  else if (color) repaintClone(clonePath, color);
   return clonePath;
 }
 
@@ -329,12 +330,23 @@ export function applyColor(clonePath, claudeAppPath, color) {
   }
 }
 
-// Put back a colour that an update removed. Once the copy has updated itself,
-// macOS (App Management) lets only Claude write inside that bundle, so an icon
-// cannot be set on it in place. A copy of it can be tinted, then swapped in.
-// Returns "done", or "open" when the copy is running and was left alone.
-export function restoreColor(clonePath, color) {
-  if (cloneIsRunning(clonePath)) return "open";
+// A colour change waiting for the copy to be closed. The launch helper applies
+// the launcher's colour on the next click when it finds this, and removes it.
+export function pendingColorPath(clonePath) {
+  return `${clonePath}.recolor`;
+}
+
+// Give a copy a colour, or with null its standard icon. Once a copy has been
+// opened or has updated itself, macOS (App Management) refuses writes inside
+// the bundle, so an icon cannot be changed in place; trying even deletes the
+// icon that is there. A copy of it can be tinted, then swapped in.
+// Returns "done", or "open" when the copy is running: it is left alone, and
+// its launcher makes the change the next time it is opened.
+export function repaintClone(clonePath, color) {
+  if (cloneIsRunning(clonePath)) {
+    fs.writeFileSync(pendingColorPath(clonePath), "", "utf8");
+    return "open";
+  }
   const tmp = `${clonePath}.refreshing`;
   const old = `${clonePath}.previous`;
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -344,7 +356,8 @@ export function restoreColor(clonePath, color) {
     } catch {
       execFileSync("/bin/cp", ["-R", clonePath, tmp], { stdio: "pipe" });
     }
-    applyColor(tmp, tmp, color);
+    if (color) applyColor(tmp, tmp, color);
+    else removeCustomIcon(tmp);
     fs.rmSync(old, { recursive: true, force: true });
     fs.renameSync(clonePath, old);
     try {
@@ -362,6 +375,7 @@ export function restoreColor(clonePath, color) {
   } catch {
     // The new copy is in place; the launcher clears the leftover.
   }
+  fs.rmSync(pendingColorPath(clonePath), { force: true });
   return "done";
 }
 
@@ -373,6 +387,7 @@ export function removeCustomIcon(appPath) {
 
 export function removeClone(name) {
   const p = clonePathFor(name);
+  fs.rmSync(pendingColorPath(p), { force: true });
   if (!fileExists(p)) return false;
   fs.rmSync(p, { recursive: true, force: true });
   return true;
