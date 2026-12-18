@@ -329,6 +329,42 @@ export function applyColor(clonePath, claudeAppPath, color) {
   }
 }
 
+// Put back a colour that an update removed. Once the copy has updated itself,
+// macOS (App Management) lets only Claude write inside that bundle, so an icon
+// cannot be set on it in place. A copy of it can be tinted, then swapped in.
+// Returns "done", or "open" when the copy is running and was left alone.
+export function restoreColor(clonePath, color) {
+  if (cloneIsRunning(clonePath)) return "open";
+  const tmp = `${clonePath}.refreshing`;
+  const old = `${clonePath}.previous`;
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    try {
+      execFileSync("/bin/cp", ["-Rc", clonePath, tmp], { stdio: "pipe" });
+    } catch {
+      execFileSync("/bin/cp", ["-R", clonePath, tmp], { stdio: "pipe" });
+    }
+    applyColor(tmp, tmp, color);
+    fs.rmSync(old, { recursive: true, force: true });
+    fs.renameSync(clonePath, old);
+    try {
+      fs.renameSync(tmp, clonePath);
+    } catch (e) {
+      fs.renameSync(old, clonePath);
+      throw e;
+    }
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  try {
+    fs.rmSync(old, { recursive: true, force: true });
+  } catch {
+    // The new copy is in place; the launcher clears the leftover.
+  }
+  return "done";
+}
+
 // Back to the bundle's own icon. Used when a profile's colour is removed.
 export function removeCustomIcon(appPath) {
   const r = runJxa(CLEARICON_JS, [appPath]);

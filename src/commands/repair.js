@@ -20,6 +20,8 @@
 import { execFileSync } from "node:child_process";
 import { select } from "@inquirer/prompts";
 import { findProfile, getRegistry } from "../registry.js";
+import { clonePathFor, runningCopies, hasCustomIcon, restoreColor } from "../appclone.js";
+import { dockPinnedPaths, repointDockTiles, DOCK_BACKUP } from "../dock.js";
 import {
   setBundleId,
   stripQuarantine,
@@ -195,6 +197,37 @@ export async function repair(args) {
     warn("Could not touch the .app, but lsregister succeeded. The fix should still work.");
   }
 
+  // ---- The Dock tile and the colour --------------------------------------
+  //
+  // A tile kept from the running window opens the profile's copy, not this
+  // launcher, so the click lands on the default account however healthy the
+  // launcher is. Repairing the launcher alone looked like it did nothing.
+
+  const copyPath = clonePathFor(name);
+  if (fileExists(copyPath)) {
+    if ((dockPinnedPaths() || []).includes(copyPath)) {
+      try {
+        repointDockTiles([{ copy: copyPath, launcher: appPath }], { restart: false });
+        ok("Its Dock tile opened the copy of Claude directly; it now opens the launcher.");
+        info(`The Dock as it was is saved in ${tildify(DOCK_BACKUP)}`);
+      } catch (e) {
+        warn(`Could not change its Dock tile: ${e.message}`);
+        info("Remove that tile and pin the launcher instead.");
+      }
+    }
+    if (profile.desktop.color && !hasCustomIcon(copyPath)) {
+      try {
+        if (restoreColor(copyPath, profile.desktop.color) === "open") {
+          info("Its colour is gone, and it is open now. The launcher puts the colour back the next time you open it.");
+        } else {
+          ok(`Put the ${profile.desktop.color} colour back. The Dock shows it from the next launch.`);
+        }
+      } catch (e) {
+        warn(`Could not put the colour back: ${e.message}`);
+      }
+    }
+  }
+
   // ---- Restart the Dock --------------------------------------------------
   //
   // Even after lsregister succeeds, the Dock keeps its own in-memory
@@ -218,6 +251,10 @@ export async function repair(args) {
   }
 
   console.log("");
+  if (runningCopies(copyPath).some((p) => !p.command.includes("--user-data-dir="))) {
+    warn(`"${name}" is open on your default account right now.`);
+    info("Open the launcher below and choose Quit and Reopen.");
+  }
   ok(`Done. Try double-clicking ${pathStr(tildify(appPath))} now.`);
   info("Pin it from Finder rather than dragging the running window's tile: that tile belongs to Claude itself, so pinning it would launch the shared Claude rather than this profile.");
   info("If it still doesn't launch, log out and log back in to force a full LaunchServices reset.");

@@ -3,6 +3,36 @@
 All notable changes to claude-multiprofile. Versions follow semver; the
 project is pre-1.0, so minor breakage may occur between 0.x releases.
 
+## 0.1.42 (2026-12-18)
+
+### Fixed
+
+- **A profile opened the default account, lost its colour, and `repair` did
+  not help.** A profile's copy of Claude only opens the right account when its
+  launcher starts it. Two things started it without one: a Dock tile kept from
+  the running window, which opens the copy itself, and macOS reopening apps
+  after a restart. The copy then ran on the default account, where the
+  profile's update block does not apply, so Claude updated it, dropped its
+  colour, and relaunched it on the default account again.
+  - `doctor --fix`, which `upgrade` runs, now makes such a Dock tile open the
+    launcher, in the same position. It used to only report the tile. The Dock
+    as it was is saved first, in `~/.config/claude-multiprofile/dock-backup.plist`.
+  - `repair` does the same, puts a lost colour back, and says so when the
+    profile is open on the default account. It used to report success and
+    change none of that.
+  - The launcher puts back a colour that a self-update removed. It only did so
+    when it rebuilt an outdated copy, and a copy that updated itself is not
+    outdated.
+  - Putting the colour back works after a self-update. From then on macOS lets
+    only Claude write inside that copy, so setting the icon on it failed with
+    "set-failed". The tool now tints a fresh copy of it and swaps that in.
+
+### Known limits
+
+- macOS has no setting to leave one app out of reopening after a restart. A
+  profile that was open comes back on the default account; click its launcher
+  and choose Quit and Reopen.
+
 ## 0.1.41 (2026-11-25)
 
 ### Added

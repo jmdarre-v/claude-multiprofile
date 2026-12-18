@@ -1,6 +1,6 @@
 // The launch helper: what a profile's launcher runs when you click it.
 //
-// Two jobs, both done at the moment you reach for the profile:
+// Three jobs, all done at the moment you reach for the profile:
 //
 //   1. Keep the profile's copy of Claude current. Copies no longer update
 //      themselves (see src/updates.js), so when /Applications/Claude.app has
@@ -11,6 +11,10 @@
 //      Login Item, an update relaunch) has no --user-data-dir and shows the
 //      default account. Clicking the launcher used to just bring that window
 //      forward. Now it asks whether to quit it and reopen it properly.
+//   3. Put a lost colour back. A copy started without its launcher is out of
+//      reach of the update block, so it can update itself, and that drops the
+//      colour while leaving the version current. Comparing versions alone
+//      never noticed, and the profile stayed uncoloured on every later click.
 //
 // It is JavaScript for Automation, run by `osascript -l JavaScript`, which
 // ships with macOS. Launchers are started from the Dock, which does not get
@@ -29,7 +33,7 @@ import { HOME, fileExists } from "./util.js";
 import { COLORS } from "./appclone.js";
 
 // Bump when HELPER_JS changes, so doctor can tell a stale copy on disk.
-export const HELPER_VERSION = 2;
+export const HELPER_VERSION = 3;
 
 const TOOL_DIR = path.join(HOME, "Library", "Application Support", "claude-multiprofile");
 export const HELPER_PATH = path.join(TOOL_DIR, "bin", "launch.js");
@@ -238,6 +242,45 @@ function tint(appPath, hue) {
   if (!ok) throw new Error('could not set the icon');
 }
 
+// Build a copy of \`from\` beside the clone, tint it, and swap it in once it is
+// complete, so a failure at any step leaves the old copy exactly as it was.
+function replace(clone, from, want, hue) {
+  var tmp = clone + '.refreshing', old = clone + '.previous';
+  if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp));
+  try {
+    try { app.doShellScript('/bin/cp -Rc ' + q(from) + ' ' + q(tmp)); }
+    catch (e) { app.doShellScript('/bin/cp -R ' + q(from) + ' ' + q(tmp)); }
+    if (version(tmp) !== want) throw new Error('the copy came out as ' + version(tmp) + ', not ' + want);
+    if (hue) tint(tmp, hue);
+    if (exists(old)) app.doShellScript('/bin/rm -rf ' + q(old));
+    app.doShellScript('/bin/mv ' + q(clone) + ' ' + q(old));
+    try { app.doShellScript('/bin/mv ' + q(tmp) + ' ' + q(clone)); }
+    catch (e) { app.doShellScript('/bin/mv ' + q(old) + ' ' + q(clone)); throw e; }
+  } catch (e) {
+    try { if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp)); } catch (e2) {}
+    throw e;
+  }
+  // The new copy is in place; a leftover is not a failure. recover() retries.
+  try { app.doShellScript('/bin/rm -rf ' + q(old)); }
+  catch (e) { log('WARN', 'could not remove the previous copy: ' + e.message); }
+  try { app.doShellScript(q(LSREGISTER) + ' -f ' + q(clone)); } catch (e) {}
+}
+
+// Put the colour back when an update the copy ran on itself dropped it. Only
+// for a copy that is not open: the Dock reads the icon when the app starts.
+// Never in place: after a self-update macOS (App Management) lets only Claude
+// write inside that bundle, so setting an icon on it is refused. A copy of it
+// is ours to tint. It is copied from itself, as it may be newer than the source.
+function restoreTint(clone, hue) {
+  if (!hue || !exists(clone) || exists(clone + '/Icon\\r')) return;
+  try {
+    replace(clone, clone, version(clone), hue);
+    log('INFO', 'put the colour back; an update had removed it');
+  } catch (e) {
+    log('WARN', 'could not put the colour back: ' + e.message);
+  }
+}
+
 // An update cut off part-way (#13: a launcher that quit and took the helper
 // with it) leaves folders behind. Put the copy back if the cut fell between
 // the two moves, clear what is left, and say so, so a helper that dies is
@@ -259,9 +302,7 @@ function recover(clone) {
   return interrupted;
 }
 
-// Rebuild the copy from its source when the source is newer. The new copy is
-// built beside the old one and swapped in only once it is complete, so a
-// failure at any step leaves the old copy exactly as it was.
+// Rebuild the copy from its source when the source is newer.
 //
 // After an interrupted attempt (see recover), this click opens the copy as it
 // is and the next one updates it, so whatever cut the last attempt short, the
@@ -279,23 +320,11 @@ function refresh(clone, source, hue, interrupted) {
   // line for doctor to find.
   log('INFO', 'updating the copy from ' + have + ' to ' + want);
 
-  var tmp = clone + '.refreshing', old = clone + '.previous';
   try {
-    if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp));
-    try { app.doShellScript('/bin/cp -Rc ' + q(source) + ' ' + q(tmp)); }
-    catch (e) { app.doShellScript('/bin/cp -R ' + q(source) + ' ' + q(tmp)); }
-    if (version(tmp) !== want) throw new Error('the copy came out as ' + version(tmp) + ', not ' + want);
-    if (hue) tint(tmp, hue);
-    if (exists(old)) app.doShellScript('/bin/rm -rf ' + q(old));
-    app.doShellScript('/bin/mv ' + q(clone) + ' ' + q(old));
-    try { app.doShellScript('/bin/mv ' + q(tmp) + ' ' + q(clone)); }
-    catch (e) { app.doShellScript('/bin/mv ' + q(old) + ' ' + q(clone)); throw e; }
-    app.doShellScript('/bin/rm -rf ' + q(old));
-    try { app.doShellScript(q(LSREGISTER) + ' -f ' + q(clone)); } catch (e) {}
+    replace(clone, source, want, hue);
     log('INFO', 'updated the copy from ' + have + ' to ' + want);
     return 'refreshed';
   } catch (e) {
-    try { if (exists(tmp)) app.doShellScript('/bin/rm -rf ' + q(tmp)); } catch (e2) {}
     log('ERROR', 'could not update the copy from ' + have + ' to ' + want + ': ' + e.message + '; opening ' + have);
     return 'failed';
   }
@@ -387,6 +416,7 @@ function run(argv) {
     }
     var r = refresh(clone, source, hue, interrupted);
     if (dry) return 'not running: ' + r;
+    restoreTint(clone, hue);
   } catch (e) {
     log('ERROR', 'unexpected: ' + e.message + '; opening as is');
     if (dry) return 'error: ' + e.message;
