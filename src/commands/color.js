@@ -16,10 +16,9 @@ import {
   COLORS,
   isColor,
   clonePathFor,
-  cloneIsRunning,
+  repaintClone,
   applyColor,
   removeCustomIcon,
-  waitForCloneLock,
 } from "../appclone.js";
 import { compileApp, launchTargetFor, refreshLauncher } from "../desktop.js";
 import { header, ok, warn, err, info, command, pathStr, fileExists, isMac } from "../util.js";
@@ -105,18 +104,15 @@ export async function color(args) {
 
   const appPath = profile.desktop.appPath;
   const hasLauncher = appPath && fileExists(appPath);
+  let state;
   try {
     // Tint from the copy's own icon: it can be a newer Claude than
     // /Applications, and it is the icon on the running window's tile.
-    // Under the copy's lock: a launcher or background update in progress
-    // read the old colour, and would otherwise swap in a copy tinted with it.
-    const release = waitForCloneLock(clone);
-    if (!release) throw new Error("its copy of Claude is being updated right now; run this again in a minute");
-    try {
-      paint(clone, clone, next);
-    } finally {
-      release();
-    }
+    // Never in place: macOS refuses that once the copy has been opened.
+    // repaintClone takes the copy's lock, so a launcher or background update
+    // in progress finishes first and then reads the new colour.
+    state = repaintClone(clone, next);
+    if (state === "done") refreshLauncher(clone);
     if (hasLauncher) {
       // Recompile so the launch helper re-tints with the new hue (or none)
       // after the next Claude update. In place: the Dock pin is kept.
@@ -141,8 +137,8 @@ export async function color(args) {
     warn("Its launcher is missing, so only the copy changed.");
     info(`Check with ${command("claude-multiprofile doctor")}.`);
   }
-  if (cloneIsRunning(clone)) {
-    info(`${profile.name} is open: the new colour appears after you quit it and open it again.`);
+  if (state === "open") {
+    info(`${profile.name} is open: the new colour appears after you quit it and open it again from its launcher.`);
   } else {
     info("The Dock shows it from the next launch.");
   }

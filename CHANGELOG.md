@@ -32,8 +32,52 @@ project is pre-1.0, so minor breakage may occur between 0.x releases.
   of them can delete another's half-made copy. `remove` and `rename` also
   clear what a cut-off update left beside the copy. A launcher that finds its copy being updated
   waits for it (up to 30 seconds) and otherwise opens the copy as it is. The
-  launch helper is now version 3; `doctor --fix`, which `upgrade` runs,
+  launch helper is now version 5; `doctor --fix`, which `upgrade` runs,
   installs it.
+
+## 0.1.43 (2026-12-18)
+
+### Fixed
+
+- **`color` failed with "set-failed" on a profile that had been opened, and
+  took its colour off.** macOS refuses changes inside a copy of Claude once it
+  has been opened, and `color` edited it in place. It now tints a fresh copy
+  and swaps that in. If the profile is open, its launcher makes the change the
+  next time you open it, and `doctor` says the change is waiting.
+- **`doctor` notices a colour that did not change.** It only checked that a
+  profile had some colour. It now compares the colour on the copy and on the
+  launcher with the one you set, and `--fix` corrects either. An icon you
+  pasted on yourself is left alone.
+
+## 0.1.42 (2026-12-18)
+
+### Fixed
+
+- **A profile opened the default account, lost its colour, and `repair` did
+  not help.** A profile's copy of Claude only opens the right account when its
+  launcher starts it. Two things started it without one: a Dock tile kept from
+  the running window, which opens the copy itself, and macOS reopening apps
+  after a restart. The copy then ran on the default account, where the
+  profile's update block does not apply, so Claude updated it, dropped its
+  colour, and relaunched it on the default account again.
+  - `doctor --fix`, which `upgrade` runs, now makes such a Dock tile open the
+    launcher, in the same position. It used to only report the tile. The Dock
+    as it was is saved first, in `~/.config/claude-multiprofile/dock-backup.plist`.
+  - `repair` does the same, puts a lost colour back, and says so when the
+    profile is open on the default account. It used to report success and
+    change none of that.
+  - The launcher puts back a colour that a self-update removed. It only did so
+    when it rebuilt an outdated copy, and a copy that updated itself is not
+    outdated.
+  - Putting the colour back works after a self-update. From then on macOS lets
+    only Claude write inside that copy, so setting the icon on it failed with
+    "set-failed". The tool now tints a fresh copy of it and swaps that in.
+
+### Known limits
+
+- macOS has no setting to leave one app out of reopening after a restart. A
+  profile that was open comes back on the default account; click its launcher
+  and choose Quit and Reopen.
 
 ## 0.1.41 (2026-11-25)
 

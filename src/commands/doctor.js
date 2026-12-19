@@ -43,6 +43,7 @@ import {
   launchTargetFor,
   launcherUsesHelper,
   launcherWaitsForHelper,
+  launcherHue,
   copyClaudeIcon,
   findClaudeApp,
   refreshLauncher,
@@ -66,12 +67,18 @@ import {
   cloneState,
   cloneVersions,
   ensureColoredClone,
-  applyColor,
+  repaintClone,
   hasCustomIcon,
+  pendingColorPath,
+  shownColor,
+  applyColor,
+  removeCustomIcon,
+  COLORS,
   parseRunningCopies,
   runningCopies,
   cloneIsRunning,
 } from "../appclone.js";
+import { parseDockPaths, dockPinnedPaths, repointDockTiles, DOCK_BACKUP } from "../dock.js";
 import { resyncDenyRules, auditDenyRules, readProtectionEnabled } from "../permissions.js";
 import { updateBlockState, blockUpdates, wantsUpdateBlock } from "../updates.js";
 import { recordFixPass } from "../state.js";
@@ -759,6 +766,46 @@ export function clonesToVersionCheck(profiles, exists = fileExists) {
   );
 }
 
+// A colour change that stopped part-way leaves the launcher on the old colour,
+// and the launcher is what paints the copy after the next Claude update. An
+// icon the user pasted on the launcher is theirs: shownColor does not name it,
+// and the repair below keeps it.
+function checkLauncherColor(t, p, fix) {
+  const { appPath, color } = p.desktop;
+  if (!appPath || !fileExists(appPath)) return;
+  const clone = clonePathFor(p.name);
+  const hue = launcherHue(appPath);
+  const wrongHue = hue !== undefined && hue !== (color ? String(COLORS[color]) : "");
+  const shown = shownColor(appPath, clone);
+  if (!wrongHue && (!shown || shown === (color || null))) return;
+
+  warn(`${p.name}: set to ${color || "no colour"}, but its launcher still has another colour.`);
+  if (!fix) {
+    info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+    t.warnings++;
+    return;
+  }
+  try {
+    compileApp({
+      name: p.name,
+      dataDir: p.desktop.dataDir,
+      appPath,
+      ...launchTargetFor(p.name, p.desktop),
+      codeConfigDir: p.code ? p.code.configDir : undefined,
+      ghConfigDir: p.code ? p.code.ghConfigDir || undefined : undefined,
+    });
+    if (shown || !hasCustomIcon(appPath)) {
+      if (color) applyColor(appPath, clone, color);
+      else removeCustomIcon(appPath);
+    }
+    refreshLauncher(appPath);
+    ok(`  Repaired: its launcher is now ${color || "the standard icon"}.`);
+  } catch (e) {
+    err(`  Could not change the launcher's colour: ${e.message}`);
+    t.problems++;
+  }
+}
+
 function checkAppClones(t, reg, fix) {
   if (!isMac()) return;
   // Every Desktop profile wants its own clone now, not just coloured ones:
@@ -810,6 +857,10 @@ function checkAppClones(t, reg, fix) {
     const clone = clonePathFor(p.name);
     const v = cloneVersions(clone, p.desktop.claudeAppPath);
     const state = cloneState(clone, p.desktop.claudeAppPath);
+
+    // First, as a copy that is behind is painted by its launcher on the next
+    // click.
+    checkLauncherColor(t, p, fix);
 
     // Behind its source: rebuilding is an upgrade, and re-tints on the way.
     if (state === "behind") {
@@ -870,6 +921,38 @@ function checkAppClones(t, reg, fix) {
       info("  installed app would be a downgrade.");
     }
 
+    // `color` was run while the profile was open. Its launcher applies it.
+    if (fileExists(pendingColorPath(clone))) {
+      info(`${p.name}: will change to ${p.desktop.color || "the standard icon"} the next time you open it.`);
+      if (cloneIsRunning(clone)) info("  It is open now, so quit it and open it again from its launcher.");
+      continue;
+    }
+
+    // Some other colour than the one set: a change that did not take.
+    const want = p.desktop.color || null;
+    const shown = shownColor(clone);
+    if (shown && shown !== want) {
+      warn(`${p.name}: set to ${want || "no colour"}, but its copy of Claude is still ${shown}.`);
+      if (!fix) {
+        info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+        t.warnings++;
+        continue;
+      }
+      try {
+        if (repaintClone(clone, want) === "open") {
+          info("  It is open now. Its launcher changes the colour the next time you open it.");
+          t.warnings++;
+        } else {
+          refreshLauncher(clone);
+          ok(`  Repaired: now ${want || "the standard icon"}. The Dock shows it from the next launch.`);
+        }
+      } catch (e) {
+        err(`  Could not change the colour: ${e.message}`);
+        t.problems++;
+      }
+      continue;
+    }
+
     // An uncoloured copy has no tint to lose, so the version was the check.
     if (!p.desktop.color) {
       ok(`${p.name}: Claude ${dim(v.clone || "")}`);
@@ -887,11 +970,14 @@ function checkAppClones(t, reg, fix) {
     info("  A Claude update replaces the whole app, and the colour went with it.");
     if (fix) {
       try {
-        // Re-tint in place from the copy's own icon. No rebuild: the build
-        // itself is fine, and may be newer than anything we could copy.
-        applyColor(clone, clone, p.desktop.color);
-        refreshLauncher(clone);
-        ok(`  Repaired: ${p.desktop.color} re-applied. The Dock shows it from the next launch.`);
+        // From the copy itself, not the source: it may be the newer build.
+        if (repaintClone(clone, p.desktop.color) === "open") {
+          info("  It is open now. Its launcher puts the colour back the next time you open it.");
+          t.warnings++;
+        } else {
+          refreshLauncher(clone);
+          ok(`  Repaired: ${p.desktop.color} re-applied. The Dock shows it from the next launch.`);
+        }
       } catch (e) {
         err(`  Could not re-apply the colour: ${e.message}`);
         t.problems++;
@@ -1257,38 +1343,10 @@ function checkManagedUpdates(t, reg, fix) {
 // question. Re-exported here for existing callers and tests.
 export { parseRunningCopies };
 
-// The Dock's plist holds binary icon blobs, so `plutil -convert json` refuses
-// the whole thing. Pull the tile URLs out of the textual plist instead.
-export function parseDockPaths(plistText) {
-  const paths = [];
-  const pattern = /"_CFURLString"\s*=\s*"([^"]*)"/g;
-  let match;
-  while ((match = pattern.exec(plistText)) !== null) {
-    const url = match[1];
-    if (!url.startsWith("file://")) continue;
-    try {
-      paths.push(decodeURIComponent(url.slice("file://".length)).replace(/\/+$/, ""));
-    } catch {
-      // A tile with an undecodable URL tells us nothing; skip it.
-    }
-  }
-  return paths;
-}
+// Same for parseDockPaths, which moved to src/dock.js.
+export { parseDockPaths };
 
-function dockPinnedPaths() {
-  try {
-    return parseDockPaths(
-      execFileSync("defaults", ["read", "com.apple.dock", "persistent-apps"], {
-        encoding: "utf8",
-        maxBuffer: 8 * 1024 * 1024,
-      })
-    );
-  } catch {
-    return null;
-  }
-}
-
-function checkDesktopLaunchPath(t, reg) {
+function checkDesktopLaunchPath(t, reg, fix) {
   if (!isMac()) return;
   const withCopies = reg.profiles.filter(
     (p) => p.desktop && p.desktop.appPath && fileExists(clonePathFor(p.name))
@@ -1298,6 +1356,7 @@ function checkDesktopLaunchPath(t, reg) {
   step("Desktop launch path");
 
   const pinned = dockPinnedPaths();
+  const repoint = [];
   let flagged = false;
 
   for (const p of withCopies) {
@@ -1309,7 +1368,12 @@ function checkDesktopLaunchPath(t, reg) {
       err(`${p.name}: running without --user-data-dir (pid ${proc.pid}).`);
       info(`  It is on the shared default profile, not ${pathStr(tildify(p.desktop.dataDir))},`);
       info("  so it shows whichever account that one is signed in to.");
-      info(`  Quit it and reopen from ${pathStr(tildify(p.desktop.appPath))}.`);
+      if (wantsUpdateBlock(p)) {
+        info("  Its update block does not apply there either, so it can update itself");
+        info("  and lose its colour.");
+      }
+      info(`  Open ${pathStr(tildify(p.desktop.appPath))}: it offers to quit this window`);
+      info("  and reopen the profile.");
       t.problems++;
     }
 
@@ -1318,8 +1382,26 @@ function checkDesktopLaunchPath(t, reg) {
       warn(`${p.name}: its Claude copy is pinned to the Dock instead of its launcher.`);
       info("  Clicking that tile starts the copy directly, skipping the launcher,");
       info("  which is what drops --user-data-dir and opens the default profile.");
-      info(`  Remove that tile and pin ${pathStr(tildify(p.desktop.appPath))} instead.`);
-      t.warnings++;
+      if (fix && fileExists(p.desktop.appPath)) {
+        repoint.push({ copy: copyPath, launcher: p.desktop.appPath });
+      } else {
+        info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
+        t.warnings++;
+      }
+    }
+  }
+
+  // All at once, so the backup holds the Dock from before any of them changed.
+  if (repoint.length > 0) {
+    const names = repoint.map((r) => pathStr(tildify(r.launcher))).join(", ");
+    try {
+      repointDockTiles(repoint);
+      ok(`Repaired: the Dock now opens ${names}.`);
+      info(`  The Dock as it was is saved in ${tildify(DOCK_BACKUP)}`);
+    } catch (e) {
+      err(`Could not change the Dock: ${e.message}`);
+      info(`  Remove the tile and pin this instead: ${names}`);
+      t.problems++;
     }
   }
 
@@ -1486,6 +1568,10 @@ function undoLastFix(args) {
   console.log("");
   info("Not part of an undo: rebuilt copies of Claude.app, re-applied colours, and a launcher's");
   info("removed icon catalog. Those are rebuilt rather than edited, and doctor --fix redoes them.");
+  if (fileExists(DOCK_BACKUP)) {
+    info("Nor is a changed Dock tile. To put the whole Dock back as it was before that change:");
+    info(`  ${command(`defaults import com.apple.dock "${DOCK_BACKUP}" && killall Dock`)}`);
+  }
 }
 
 export async function doctor(args = []) {
@@ -1541,7 +1627,7 @@ export async function doctor(args = []) {
   checkAccountCollisions(t, reg);
   checkAppClones(t, reg, fix);
   checkManagedUpdates(t, reg, fix);
-  checkDesktopLaunchPath(t, reg);
+  checkDesktopLaunchPath(t, reg, fix);
   checkGhIsolation(t, reg, fix);
   checkSeededProfiles(t, reg, fix);
   checkDesktopConnectors(t, reg);

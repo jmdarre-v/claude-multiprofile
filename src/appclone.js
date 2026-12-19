@@ -379,8 +379,10 @@ export function ensureColoredClone({ name, claudeAppPath, color, force = false }
 
     // Tint from the copy's own icon, not the source's. A copy that updated
     // itself can be a newer build than /Applications, and its icon is the one
-    // that belongs on its tile.
-    if (color) applyColor(clonePath, clonePath, color);
+    // that belongs on its tile. A copy kept as it was is never tinted in
+    // place (see repaintClone); we already hold its lock.
+    if (color && rebuild) applyColor(clonePath, clonePath, color);
+    else if (color) repaintCloneLocked(clonePath, color);
   } finally {
     release();
   }
@@ -414,6 +416,81 @@ export function hasCustomIcon(appPath) {
   }
 }
 
+// ---- Which colour is it really? ---------------------------------------------
+
+// argv: <custom icon .icns> <Claude's own .icns> <hue>... Prints how far the
+// first is from the second under each rotation: the average difference per
+// colour channel over a grid of points, 0 (the same) to 1.
+const TINTGAP_JS = `
+ObjC.import('AppKit');
+ObjC.import('CoreImage');
+function grid(ci) {
+  var rep = $.NSCIImageRep.imageRepWithCIImage(ci);
+  var img = $.NSImage.alloc.initWithSize(rep.size);
+  img.addRepresentation(rep);
+  var b = $.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);
+  var w = b.pixelsWide, h = b.pixelsHigh, out = [];
+  for (var i = 0; i < 24; i++) for (var j = 0; j < 24; j++) {
+    var c = b.colorAtXY(Math.floor((i + 0.5) * w / 24), Math.floor((j + 0.5) * h / 24)).colorUsingColorSpace($.NSColorSpace.sRGBColorSpace);
+    var a = c.isNil() ? 0 : c.alphaComponent;
+    if (a === 0) out.push(0, 0, 0);
+    else out.push(c.redComponent * a, c.greenComponent * a, c.blueComponent * a);
+  }
+  return out;
+}
+function run(argv) {
+  var ci = argv.slice(0, 2).map(function (p) { return $.CIImage.imageWithData($.NSData.dataWithContentsOfFile(p)); });
+  var shown = grid(ci[0]);
+  return argv.slice(2).map(function (deg) {
+    var f = $.CIFilter.filterWithName('CIHueAdjust');
+    f.setDefaults;
+    f.setValueForKey(ci[1], 'inputImage');
+    f.setValueForKey($.NSNumber.numberWithDouble(parseFloat(deg) * Math.PI / 180), 'inputAngle');
+    var sum = 0;
+    grid(f.valueForKey('outputImage')).forEach(function (v, i) { sum += Math.abs(v - shown[i]); });
+    return sum / shown.length;
+  }).join(' ');
+}`;
+
+// Our own tint reads back as 0.0000; the two closest colours (pink and red)
+// are 0.033 apart. Above this it is not one of our tints. See shownColor.
+const TINT_MATCH = 0.015;
+
+// How far an app's custom icon is from each of our tints, by colour name, or
+// null when it has none or it cannot be read. Read from the icon itself, not
+// through NSWorkspace, which can answer from a cache.
+export function tintGaps(appPath, iconApp = appPath) {
+  const icns = findAppIcns(iconApp);
+  if (!icns || !hasCustomIcon(appPath)) return null;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-hue-"));
+  try {
+    // A resource fork: data offset at byte 0, then a length and the .icns.
+    const fork = fs.readFileSync(path.join(appPath, "Icon\r", "..namedfork", "rsrc"));
+    const at = fork.readUInt32BE(0);
+    const file = path.join(tmp, "i.icns");
+    fs.writeFileSync(file, fork.subarray(at + 4, at + 4 + fork.readUInt32BE(at)));
+    const names = Object.keys(COLORS);
+    const gaps = runJxa(TINTGAP_JS, [file, icns, ...names.map((n) => String(COLORS[n]))]).split(" ").map(Number);
+    if (gaps.length !== names.length || !gaps.every(Number.isFinite)) return null;
+    return Object.fromEntries(names.map((n, i) => [n, gaps[i]]));
+  } catch {
+    return null;
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// The colour this tool gave an app, read off its icon, or null. An icon that
+// is none of our tints is the user's own, pasted in Get Info as the README
+// describes: it is null too, so nothing treats it as a wrong colour and
+// removes it. `iconApp` supplies Claude's untinted icon.
+export function shownColor(appPath, iconApp = appPath) {
+  const gaps = tintGaps(appPath, iconApp);
+  if (!gaps) return null;
+  const [name, gap] = Object.entries(gaps).reduce((a, b) => (b[1] < a[1] ? b : a));
+  return gap < TINT_MATCH ? name : null;
+}
+
 export function applyColor(clonePath, claudeAppPath, color) {
   const icns = findAppIcns(claudeAppPath);
   if (!icns) throw new Error("No .icns found inside Claude.app");
@@ -433,6 +510,55 @@ export function applyColor(clonePath, claudeAppPath, color) {
   }
 }
 
+// A colour change waiting for the copy to be closed. The launch helper applies
+// the launcher's colour on the next click when it finds this, and removes it.
+export function pendingColorPath(clonePath) {
+  return `${clonePath}.recolor`;
+}
+
+// Give a copy a colour, or with null its standard icon. Once a copy has been
+// opened or has updated itself, macOS (App Management) refuses writes inside
+// the bundle, so an icon cannot be changed in place; trying even deletes the
+// icon that is there. A copy of it can be tinted, then swapped in.
+// Returns "done", or "open" when the copy is running: it is left alone, and
+// its launcher makes the change the next time it is opened.
+export function repaintClone(clonePath, color) {
+  if (cloneIsRunning(clonePath)) {
+    fs.writeFileSync(pendingColorPath(clonePath), "", "utf8");
+    return "open";
+  }
+  const tmp = `${clonePath}.refreshing`;
+  const old = `${clonePath}.previous`;
+  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    try {
+      execFileSync("/bin/cp", ["-Rc", clonePath, tmp], { stdio: "pipe" });
+    } catch {
+      execFileSync("/bin/cp", ["-R", clonePath, tmp], { stdio: "pipe" });
+    }
+    if (color) applyColor(tmp, tmp, color);
+    else removeCustomIcon(tmp);
+    fs.rmSync(old, { recursive: true, force: true });
+    fs.renameSync(clonePath, old);
+    try {
+      fs.renameSync(tmp, clonePath);
+    } catch (e) {
+      fs.renameSync(old, clonePath);
+      throw e;
+    }
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    throw e;
+  }
+  try {
+    fs.rmSync(old, { recursive: true, force: true });
+  } catch {
+    // The new copy is in place; the launcher clears the leftover.
+  }
+  fs.rmSync(pendingColorPath(clonePath), { force: true });
+  return "done";
+}
+
 // Back to the bundle's own icon. Used when a profile's colour is removed.
 export function removeCustomIcon(appPath) {
   const r = runJxa(CLEARICON_JS, [appPath]);
@@ -443,7 +569,8 @@ export function removeCustomIcon(appPath) {
 // copy's lock so a launcher or sweep cannot be rebuilding it at the time.
 export function removeClone(name, { timeoutMs } = {}) {
   const p = clonePathFor(name);
-  const leftovers = [".refreshing", ".previous"].map((s) => p + s);
+  // .recolor is a colour change waiting for the copy to be closed.
+  const leftovers = [".refreshing", ".previous", ".recolor"].map((s) => p + s);
   if (!fileExists(p) && !leftovers.some((x) => fileExists(x))) return false;
   const release = waitForCloneLock(p, timeoutMs);
   if (!release) throw new Error(`the copy at ${tildify(p)} is being updated; run this again in a minute`);
