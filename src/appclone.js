@@ -236,6 +236,190 @@ export function cloneIsRunning(clonePath, psOutput = psSnapshot()) {
   return runningCopies(clonePath, psOutput).length > 0;
 }
 
+// ---- One update of a copy at a time ------------------------------------------
+//
+// The launcher and the background updater both rebuild copies. Two of them on
+// the same copy would delete each other's half-made folders, so each takes a
+// lock first: a folder beside the copy holding the owner's pid.
+//
+// Taking it is atomic. The folder is made under a unique name with the pid
+// already inside, then renamed to <copy>.lock. A rename onto a folder that
+// is not empty fails, and a lock is never empty, so exactly one process gets
+// it, and every lock anyone can see has its pid.
+//
+// A lock is stale only when its owner is gone: no process has that pid, or
+// the one that has it started after the lock was made (the pid was reused).
+// An owner that is still running keeps its lock however long it takes.
+// Taking over a stale lock is atomic too. It is renamed to a unique name
+// first, so of two processes that both judged it stale only one moves it.
+// The one that moved it judges it again: if another process had already
+// replaced the stale lock with a fresh one, that is what was moved, and it
+// is put straight back, never deleted.
+//
+// The same protocol is written twice, here for Node (doctor --fix, add,
+// color, rename, remove) and in HELPER_JS (src/launchhelper.js) for the
+// launcher and the sweep. The format is the contract: `<copy>.lock/pid`.
+
+// A lock with no pid file was not made by this protocol (by hand, or by an
+// older build part-way through making one): stale once it is this old.
+const EMPTY_LOCK_STALE_MS = 30 * 1000;
+// ps reports start times to the second.
+const PID_REUSE_SLACK_MS = 2000;
+
+export function cloneLockPath(clonePath) {
+  return clonePath + ".lock";
+}
+
+// ps's elapsed time, [[dd-]hh:]mm:ss, in seconds, or null if unreadable.
+// (macOS ps has no etimes.)
+export function parseElapsed(text) {
+  let t = String(text).trim();
+  let days = 0;
+  const dash = t.indexOf("-");
+  if (dash >= 0) {
+    days = Number(t.slice(0, dash));
+    t = t.slice(dash + 1);
+  }
+  const parts = t.split(":").map(Number);
+  if (parts.length < 2 || parts.length > 3 || !Number.isInteger(days) || !parts.every(Number.isInteger)) return null;
+  return days * 86400 + parts.reduce((acc, x) => acc * 60 + x, 0);
+}
+
+// null when no process has this pid; otherwise when it started (ms since the
+// epoch), or null for the time when ps cannot say.
+function processInfo(pid) {
+  let out;
+  try {
+    out = execFileSync("/bin/ps", ["-o", "etime=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return null; // ps exits 1 when there is no such process
+  }
+  const secs = parseElapsed(out);
+  return { startMs: secs === null ? null : Date.now() - secs * 1000 };
+}
+
+// `holder(pid)` is processInfo; tests pass their own. `now` only ages a lock
+// with no pid file: an owner that is running keeps its lock at any age.
+export function cloneLockIsStale(lockPath, { now = Date.now(), holder = processInfo } = {}) {
+  let made;
+  let pid = NaN;
+  try {
+    const pidFile = path.join(lockPath, "pid");
+    pid = parseInt(fs.readFileSync(pidFile, "utf8"), 10);
+    made = fs.statSync(pidFile).mtimeMs;
+  } catch {
+    // No pid file: see EMPTY_LOCK_STALE_MS.
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    try {
+      return now - fs.statSync(lockPath).mtimeMs > EMPTY_LOCK_STALE_MS;
+    } catch {
+      return false; // no lock at all is not a stale one
+    }
+  }
+  const info = holder(pid);
+  if (!info) return true;
+  return info.startMs !== null && info.startMs > made + PID_REUSE_SLACK_MS;
+}
+
+function tempName(lock, kind) {
+  return `${lock}.${kind}-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// true: ours. false: someone else's.
+function createLock(lock) {
+  const tmp = tempName(lock, "new");
+  fs.mkdirSync(tmp);
+  try {
+    fs.writeFileSync(path.join(tmp, "pid"), String(process.pid), "utf8");
+    fs.renameSync(tmp, lock);
+    return true;
+  } catch (e) {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    if (e.code === "ENOTEMPTY" || e.code === "EEXIST") return false;
+    throw e;
+  }
+}
+
+// Clear a lock judged stale. Returns whether it is gone (by us or another).
+// Exported for the tests.
+export function clearStaleLock(lock) {
+  const moved = tempName(lock, "stale");
+  try {
+    fs.renameSync(lock, moved);
+  } catch (e) {
+    if (e.code === "ENOENT") return true; // another process cleared it first
+    throw e;
+  }
+  if (cloneLockIsStale(moved)) {
+    fs.rmSync(moved, { recursive: true, force: true });
+    return true;
+  }
+  // A fresh lock, made after we looked: put it back for its owner.
+  try {
+    fs.renameSync(moved, lock);
+  } catch {
+    // A third process took the lock in the instant it was away. Its owner
+    // has lost it; nothing would ever look at this name again.
+    fs.rmSync(moved, { recursive: true, force: true });
+  }
+  return false;
+}
+
+// Returns a release function, or null if another process holds the lock.
+export function tryCloneLock(clonePath) {
+  const lock = cloneLockPath(clonePath);
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (createLock(lock)) {
+      return () => {
+        try {
+          if (fs.readFileSync(path.join(lock, "pid"), "utf8") === String(process.pid)) {
+            fs.rmSync(lock, { recursive: true, force: true });
+          }
+        } catch {
+          // Already gone; cleaned up by hand.
+        }
+      };
+    }
+    if (attempt > 0 || !cloneLockIsStale(lock) || !clearStaleLock(lock)) return null;
+  }
+  return null;
+}
+
+// Whether a live process holds this copy's lock right now: an update is in
+// progress, and what it leaves beside the copy is not a cut-off update.
+export function cloneLockHeld(clonePath) {
+  const lock = cloneLockPath(clonePath);
+  return fileExists(lock) && !cloneLockIsStale(lock);
+}
+
+// tryCloneLock, but willing to wait for a holder that is mid-update: a
+// launcher or sweep is done in seconds. For commands that cannot simply skip
+// the copy (remove, rename). Returns a release function, or null on timeout.
+export function waitForCloneLock(clonePath, timeoutMs = 30 * 1000) {
+  const deadline = Date.now() + timeoutMs;
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    const release = tryCloneLock(clonePath);
+    if (release || Date.now() >= deadline) return release;
+    Atomics.wait(nap, 0, 0, 250); // a synchronous sleep; these commands are synchronous
+  }
+}
+
+// Thrown by the commands that change a copy when its lock stays held, so a
+// caller such as doctor can tell "busy, try later" from a real failure.
+export class CloneBusyError extends Error {
+  constructor(clonePath) {
+    super(`its copy of Claude is being updated right now; run this again in a minute`);
+    this.code = "CLONE_BUSY";
+    this.clonePath = clonePath;
+  }
+}
+
 // True when the copy needs building: missing, or older than its source.
 export function cloneIsStale(clonePath, claudeAppPath) {
   const state = cloneState(clonePath, claudeAppPath);
@@ -261,26 +445,35 @@ export function ensureColoredClone({ name, claudeAppPath, color, force = false }
   }
 
   const clonePath = clonePathFor(name);
-  // Never rebuild a copy that is open: the delete below would pull the app
-  // out from under it. Keeping the current copy is always safe, and the
-  // launcher rebuilds it on the first click after it is quit.
-  const rebuild = (force || cloneIsStale(clonePath, claudeAppPath)) && !cloneIsRunning(clonePath);
-  if (rebuild) {
-    fs.mkdirSync(CLONE_PARENT, { recursive: true });
-    if (fileExists(clonePath)) fs.rmSync(clonePath, { recursive: true, force: true });
-    // -c asks for an APFS clone; fall back to a real copy on other filesystems.
-    try {
-      execFileSync("/bin/cp", ["-Rc", claudeAppPath, clonePath]);
-    } catch {
-      execFileSync("/bin/cp", ["-R", claudeAppPath, clonePath]);
+  // The launcher or the background updater may be rebuilding this copy right
+  // now; deleting it underneath them would leave neither copy whole.
+  const release = tryCloneLock(clonePath);
+  if (!release) throw new CloneBusyError(clonePath);
+  try {
+    // Never rebuild a copy that is open: the delete below would pull the app
+    // out from under it. Keeping the current copy is always safe, and the
+    // launcher rebuilds it on the first click after it is quit.
+    const rebuild = (force || cloneIsStale(clonePath, claudeAppPath)) && !cloneIsRunning(clonePath);
+    if (rebuild) {
+      fs.mkdirSync(CLONE_PARENT, { recursive: true });
+      if (fileExists(clonePath)) fs.rmSync(clonePath, { recursive: true, force: true });
+      // -c asks for an APFS clone; fall back to a real copy on other filesystems.
+      try {
+        execFileSync("/bin/cp", ["-Rc", claudeAppPath, clonePath]);
+      } catch {
+        execFileSync("/bin/cp", ["-R", claudeAppPath, clonePath]);
+      }
     }
-  }
 
-  // Tint from the copy's own icon, not the source's. A copy that updated
-  // itself can be a newer build than /Applications, and its icon is the one
-  // that belongs on its tile.
-  if (color && rebuild) applyColor(clonePath, clonePath, color);
-  else if (color) repaintClone(clonePath, color);
+    // Tint from the copy's own icon, not the source's. A copy that updated
+    // itself can be a newer build than /Applications, and its icon is the one
+    // that belongs on its tile. A copy kept as it was is never tinted in
+    // place (see repaintClone); we already hold its lock.
+    if (color && rebuild) applyColor(clonePath, clonePath, color);
+    else if (color) repaintCloneLocked(clonePath, color);
+  } finally {
+    release();
+  }
   return clonePath;
 }
 
@@ -417,7 +610,22 @@ export function pendingColorPath(clonePath) {
 // icon that is there. A copy of it can be tinted, then swapped in.
 // Returns "done", or "open" when the copy is running: it is left alone, and
 // its launcher makes the change the next time it is opened.
-export function repaintClone(clonePath, color) {
+//
+// Under the copy's lock, since it swaps the copy as an update does: an update
+// in progress finishes first (it re-reads the colour once it has the lock, so
+// it builds with this one). Throws CloneBusyError if that takes too long.
+export function repaintClone(clonePath, color, { timeoutMs } = {}) {
+  const release = waitForCloneLock(clonePath, timeoutMs);
+  if (!release) throw new CloneBusyError(clonePath);
+  try {
+    return repaintCloneLocked(clonePath, color);
+  } finally {
+    release();
+  }
+}
+
+// repaintClone for a caller that already holds the lock.
+function repaintCloneLocked(clonePath, color) {
   if (cloneIsRunning(clonePath)) {
     fs.writeFileSync(pendingColorPath(clonePath), "", "utf8");
     return "open";
@@ -460,11 +668,20 @@ export function removeCustomIcon(appPath) {
   if (r !== "OK") throw new Error(`Could not remove the icon: ${r}`);
 }
 
-export function removeClone(name) {
+// Deletes the copy, and anything a cut-off update left beside it, under the
+// copy's lock so a launcher or sweep cannot be rebuilding it at the time.
+export function removeClone(name, { timeoutMs } = {}) {
   const p = clonePathFor(name);
-  fs.rmSync(pendingColorPath(p), { force: true });
-  if (!fileExists(p)) return false;
-  fs.rmSync(p, { recursive: true, force: true });
+  // .recolor is a colour change waiting for the copy to be closed.
+  const leftovers = [".refreshing", ".previous", ".recolor"].map((s) => p + s);
+  if (!fileExists(p) && !leftovers.some((x) => fileExists(x))) return false;
+  const release = waitForCloneLock(p, timeoutMs);
+  if (!release) throw new CloneBusyError(p);
+  try {
+    for (const x of [p, ...leftovers]) fs.rmSync(x, { recursive: true, force: true });
+  } finally {
+    release();
+  }
   return true;
 }
 

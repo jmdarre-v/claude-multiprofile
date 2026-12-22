@@ -123,8 +123,13 @@ export async function remove(args) {
     // The coloured clone is ours, derived entirely from Claude.app, and holds
     // no user data. Remove it without asking; keeping it would strand a few
     // hundred megabytes of apparent size the user never chose to keep.
-    if (removeClone(profile.name)) {
-      ok("Removed this profile's coloured Claude clone.");
+    try {
+      if (removeClone(profile.name)) {
+        ok("Removed this profile's coloured Claude clone.");
+      }
+    } catch (e) {
+      warn(`Could not remove this profile's copy of Claude: ${e.message}`);
+      info(`It is at ${pathStr(tildify(clonePathFor(profile.name)))}; delete it by hand once nothing is updating it.`);
     }
 
     const wipeDesktopData = await confirm({

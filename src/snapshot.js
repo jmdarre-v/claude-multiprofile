@@ -7,7 +7,8 @@
 //
 // What a snapshot covers: the small files --fix edits. Each Code profile's
 // settings.json and plugin manifests; each launcher's script, Info.plist and
-// icon; the launch helper; the update-block folders it creates; state.json.
+// icon; the launch helper and the background updater's LaunchAgent; the
+// update-block folders it creates; state.json.
 //
 // What it does not: rebuilt copies of Claude.app, a re-applied colour, and a
 // launcher's removed asset catalog. Those are rebuilt from the installed
@@ -23,6 +24,7 @@ import crypto from "node:crypto";
 import { configDir } from "./registry.js";
 import { localConfigRootFor } from "./updates.js";
 import { HELPER_PATH } from "./launchhelper.js";
+import { AGENT_PLIST } from "./updater.js";
 
 const SNAP_ROOT = path.join(configDir(), "snapshots");
 const KEEP = 10;
@@ -38,7 +40,7 @@ function sha(file) {
 
 // Every path a fix run may edit, for this registry.
 export function fixTargets(reg) {
-  const files = [HELPER_PATH, path.join(configDir(), "state.json")];
+  const files = [HELPER_PATH, AGENT_PLIST, path.join(configDir(), "state.json")];
   const dirs = [];
   for (const p of (reg && reg.profiles) || []) {
     if (p.code && p.code.configDir) {

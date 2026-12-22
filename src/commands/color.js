@@ -109,6 +109,8 @@ export async function color(args) {
     // Tint from the copy's own icon: it can be a newer Claude than
     // /Applications, and it is the icon on the running window's tile.
     // Never in place: macOS refuses that once the copy has been opened.
+    // repaintClone takes the copy's lock, so a launcher or background update
+    // in progress finishes first and then reads the new colour.
     state = repaintClone(clone, next);
     if (state === "done") refreshLauncher(clone);
     if (hasLauncher) {

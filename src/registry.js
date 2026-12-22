@@ -11,16 +11,15 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { HOME } from "./util.js";
+import { registryPathFrom } from "./util.js";
 
 // ---- Where the registry lives ---------------------------------------------
 //
 // XDG_CONFIG_HOME is the standard for app config on Linux and increasingly
 // adopted on macOS. We honor it if set, otherwise default to ~/.config.
 
-const CONFIG_HOME = process.env.XDG_CONFIG_HOME || path.join(HOME, ".config");
-const REGISTRY_DIR = path.join(CONFIG_HOME, "claude-multiprofile");
-const REGISTRY_PATH = path.join(REGISTRY_DIR, "profiles.json");
+const REGISTRY_PATH = registryPathFrom();
+const REGISTRY_DIR = path.dirname(REGISTRY_PATH);
 
 // The tool's config folder, for the few files that sit beside the registry.
 export function configDir() {

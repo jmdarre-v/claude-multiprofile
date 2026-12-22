@@ -94,6 +94,13 @@ export function dim(s) {
 
 export const HOME = os.homedir();
 
+// Where the profile registry lives: $XDG_CONFIG_HOME, or ~/.config, as
+// read when this is called. Here rather than in registry.js so that the
+// launch helper can embed it without loading the registry.
+export function registryPathFrom(env = process.env) {
+  return path.join(env.XDG_CONFIG_HOME || path.join(HOME, ".config"), "claude-multiprofile", "profiles.json");
+}
+
 export function expandHome(p) {
   // Lets us accept "~/foo" everywhere and resolve it once.
   if (!p) return p;

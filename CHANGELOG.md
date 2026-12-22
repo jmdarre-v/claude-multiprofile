@@ -3,6 +3,48 @@
 All notable changes to claude-multiprofile. Versions follow semver; the
 project is pre-1.0, so minor breakage may occur between 0.x releases.
 
+## Unreleased
+
+### Added
+
+- **`updater`: keep closed Desktop profiles current in the background**
+  (#34). Requested by @rignaneseleo. A profile's copy of Claude was only
+  rebuilt when the profile was opened, so one you rarely open stayed on an
+  old Claude until you did. `claude-multiprofile updater on` installs an
+  optional per-user LaunchAgent that runs the launch helper with `--sweep`
+  when `/Applications/Claude.app` changes, every 15 minutes, and at login,
+  and updates every copy that is behind and not open. It reuses the
+  launcher's own update and recovery rather than a second copy of them. A
+  profile that is open is never touched: it is marked pending and updated
+  once it is quit. The new copy must pass Claude's code signature check, so
+  one taken while Claude was replacing itself is discarded; a failure is not
+  retried for the same Claude version for an hour; and an update cut off by
+  a restart is undone at login and finished at the next check. Profile
+  data, sign-ins, connectors, colours, bundle identifiers and launchers are
+  not touched. `updater` shows what it did, `updater run` checks now, and
+  `updater off` removes it. Off by default.
+
+### Fixed
+
+- **Two updates of the same copy could run at once.** A launcher click, the
+  new background updater, and `add`, `color`, `repair`, `rename`, `remove`
+  and `doctor --fix` (including its clean-up of a cut-off update and its
+  colour repairs) now take a lock on a profile's copy before changing it, so
+  none of them can delete another's half-made copy. Taking the lock, and
+  taking over one left by a process that has died, are both atomic: a lock
+  is only taken over once no running process holds it (a pid that was
+  reused does not count), never because of its age alone. `doctor` reports a
+  copy that is being updated as just that, not as an update that was cut
+  off, and leaves it alone. `remove` and `rename` also clear what a cut-off
+  update left beside the copy. A launcher that finds its copy being updated
+  waits for it (up to 30 seconds) and then opens the copy as it is, or, if
+  the copy is not at its path at that moment, says so instead of opening
+  nothing. An update reads the profile's colour once it holds the lock, so a
+  `color` change made while it waited is not undone. `updater on` waits for
+  launchd to finish unloading the old job before loading the new one, and
+  retries if launchd refuses it. The launch helper is now version 5;
+  `doctor --fix`, which `upgrade` runs, installs it.
+
 ## 0.1.43 (2026-12-18)
 
 ### Fixed
