@@ -37,8 +37,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { HOME, fileExists } from "./util.js";
-import { COLORS } from "./appclone.js";
+import { HOME, fileExists, registryPathFrom } from "./util.js";
+import { COLORS, CLONE_PARENT } from "./appclone.js";
 
 // Bump when HELPER_JS changes, so doctor can tell a stale copy on disk.
 export const HELPER_VERSION = 5;
@@ -147,9 +147,15 @@ var LOG = null; // set in run(): CMP_LAUNCH_LOG (tests) or the tool's own log
 var LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
 var label = 'launcher';
 var lastError = '';
-// Same table as COLORS in src/appclone.js, for the sweep, which reads each
-// profile's colour by name from the registry.
+// Same table as COLORS in src/appclone.js. An update reads the profile's
+// colour from the registry once it holds the copy's lock, so a \`color\` run
+// while it waited is not undone by the colour it started with.
 var HUES = ${JSON.stringify(COLORS)};
+var PROFILE_NAME = /^[a-z0-9][a-z0-9-]*$/;
+// Where the tool kept them when it wrote this file. A launcher's copy is
+// matched by its full path, so a copy anywhere else (a test's) never is.
+var REGISTRY = ${JSON.stringify(registryPathFrom())};
+var CLONES = ${JSON.stringify(CLONE_PARENT)};
 
 function env(name) {
   var v = $.NSProcessInfo.processInfo.environment.objectForKey(name);
@@ -219,44 +225,82 @@ function checkSignature(source, built) {
   catch (e) { throw new Error('the copy does not pass its code signature check (was Claude.app being updated?)'); }
 }
 
-// ---- One update of a copy at a time (see tryCloneLock in src/appclone.js)
-var LOCK_STALE_SECONDS = 600;
+// ---- One update of a copy at a time (see tryCloneLock in src/appclone.js,
+// which explains the protocol; this is the same one, for the launcher and
+// the sweep)
+var EMPTY_LOCK_STALE_SECONDS = 30;
+var PID_REUSE_SLACK_SECONDS = 2;
 function myPid() { return String($.NSProcessInfo.processInfo.processIdentifier); }
 function readText(p) {
   var s = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
   return s.isNil() ? null : s.js;
 }
+function ageOf(p) {
+  var attrs = fm.attributesOfItemAtPathError(p, null);
+  return attrs.isNil() ? null : -attrs.fileModificationDate.timeIntervalSinceNow;
+}
+// ps's elapsed time, [[dd-]hh:]mm:ss, in seconds, or null.
+function elapsedSeconds(text) {
+  var t = String(text).trim(), days = 0, dash = t.indexOf('-');
+  if (dash >= 0) { days = Number(t.slice(0, dash)); t = t.slice(dash + 1); }
+  var parts = t.split(':').map(Number);
+  if (parts.length < 2 || parts.length > 3 || !(days >= 0) || parts.some(function (x) { return !(x >= 0); })) return null;
+  return days * 86400 + parts.reduce(function (acc, x) { return acc * 60 + x; }, 0);
+}
 function lockIsStale(lk) {
-  var attrs = fm.attributesOfItemAtPathError(lk, null);
-  if (attrs.isNil()) return false;
-  var age = -attrs.fileModificationDate.timeIntervalSinceNow;
-  if (age > LOCK_STALE_SECONDS) return true;
   var pid = parseInt(readText(lk + '/pid') || '', 10);
-  if (!(pid > 0)) return age > 30;
-  try { app.doShellScript('kill -0 ' + pid); return false; }
-  catch (e) { return !/not permitted/i.test(e.message); }
+  if (!(pid > 0)) {
+    var age = ageOf(lk);
+    return age !== null && age > EMPTY_LOCK_STALE_SECONDS;
+  }
+  var out;
+  try { out = app.doShellScript('/bin/ps -o etime= -p ' + pid); }
+  catch (e) { return true; } // no such process
+  var ran = elapsedSeconds(out), made = ageOf(lk + '/pid');
+  // A process younger than the lock is not the one that made it.
+  return ran !== null && made !== null && ran + PID_REUSE_SLACK_SECONDS < made;
+}
+function tempName(lk, kind) {
+  return lk + '.' + kind + '-' + myPid() + '-' + Math.random().toString(36).slice(2, 10);
+}
+// true: ours. false: someone else's. null: the folder cannot be written.
+function createLock(lk) {
+  var tmp = tempName(lk, 'new');
+  if (!fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(tmp, false, $(), null)) return null;
+  if ($(myPid()).writeToFileAtomicallyEncodingError(tmp + '/pid', true, $.NSUTF8StringEncoding, null) &&
+      fm.moveItemAtPathToPathError(tmp, lk, null)) return true;
+  fm.removeItemAtPathError(tmp, null);
+  return false;
+}
+// Move it aside, judge it again, and put it back if it turns out to be a
+// fresh lock someone took after we looked. Returns whether it is gone.
+function clearStaleLock(lk) {
+  var moved = tempName(lk, 'stale');
+  if (!fm.moveItemAtPathToPathError(lk, moved, null)) return !exists(lk);
+  if (lockIsStale(moved)) {
+    try { app.doShellScript('/bin/rm -rf ' + q(moved)); } catch (e) {}
+    return true;
+  }
+  if (!fm.moveItemAtPathToPathError(moved, lk, null)) {
+    try { app.doShellScript('/bin/rm -rf ' + q(moved)); } catch (e) {}
+  }
+  return false;
 }
 function takeLock(clone, waitSeconds) {
   var lk = clone + '.lock';
   var deadline = Date.now() + waitSeconds * 1000;
-  var tookOver = false, retried = false;
+  var vanished = 0;
   for (;;) {
-    if (fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(lk, false, $(), null)) {
-      $(myPid()).writeToFileAtomicallyEncodingError(lk + '/pid', true, $.NSUTF8StringEncoding, null);
-      return true;
+    var got = createLock(lk);
+    if (got) return true;
+    if (got === null) {
+      log('WARN', 'could not create ' + lk + '; updating without it is unsafe, so not updating');
+      return false;
     }
-    // mkdir failed and there is no lock: not contention but a folder that
-    // cannot be written. Waiting would only delay opening Claude.
-    // (Retried once: the holder may have released it in between.)
-    if (!exists(lk)) {
-      if (retried) { log('WARN', 'could not create ' + lk + '; updating without it is unsafe, so not updating'); return false; }
-      retried = true;
-      continue;
-    }
-    if (!tookOver && lockIsStale(lk)) {
-      tookOver = true;
-      log('WARN', 'an earlier update left its lock behind; taking it over');
-      try { app.doShellScript('/bin/rm -rf ' + q(lk)); } catch (e) {}
+    // Not created, yet no lock there: its holder released it just then.
+    if (!exists(lk) && ++vanished <= 3) continue;
+    if (lockIsStale(lk) && clearStaleLock(lk)) {
+      log('WARN', 'an earlier update left its lock behind; took it over');
       continue;
     }
     if (Date.now() >= deadline) return false;
@@ -268,6 +312,21 @@ function releaseLock(clone) {
   if (readText(lk + '/pid') === myPid()) {
     try { app.doShellScript('/bin/rm -rf ' + q(lk)); } catch (e) {}
   }
+}
+
+// The profile's colour as the registry says now, as a hue ('' for none), or
+// \`fallback\` when the registry cannot say: unreadable, or no profile whose
+// copy is this one. Called with the copy's lock held.
+function hueNow(registryPath, clonesDir, clone, fallback) {
+  var reg = readJson(registryPath);
+  if (!reg || !(reg.profiles instanceof Array)) return fallback;
+  for (var i = 0; i < reg.profiles.length; i++) {
+    var p = reg.profiles[i];
+    if (!p || !p.desktop || !PROFILE_NAME.test(String(p.name))) continue;
+    if (clonesDir + '/Claude ' + p.name + '.app' !== clone) continue;
+    return Object.prototype.hasOwnProperty.call(HUES, p.desktop.color) ? String(HUES[p.desktop.color]) : '';
+  }
+  return fallback;
 }
 
 function compare(a, b) {
@@ -500,11 +559,25 @@ function open(args) {
 // finish in time, open the copy as it is, as every other failure here does.
 function refreshLocked(clone, source, hue) {
   var wait = parseFloat(env('CMP_LOCK_WAIT'));
-  if (!takeLock(clone, isNaN(wait) ? 30 : wait)) {
+  if (isNaN(wait)) wait = 30;
+  if (!takeLock(clone, wait)) {
     // Tell the holder this copy is being opened: a background update checks
     // for this just before its swap, and backs off. ps alone would miss an
     // app that \`open\` has not started yet.
-    try { $('opened').writeToFileAtomicallyEncodingError(clone + '.lock/opened', true, $.NSUTF8StringEncoding, null); } catch (e) {}
+    if (exists(clone + '.lock')) {
+      try { $('opened').writeToFileAtomicallyEncodingError(clone + '.lock/opened', true, $.NSUTF8StringEncoding, null); } catch (e) {}
+    }
+    // An update between its two moves has the copy at .previous for a
+    // moment. Putting it back is the holder's job, not ours: give it time
+    // to finish rather than open a path that is not there.
+    var settle = Date.now() + Math.min(10, wait) * 1000;
+    while (!exists(clone) && Date.now() < settle) delay(0.25);
+    if (!exists(clone)) {
+      log('ERROR', 'the copy is not at ' + clone + ' and another update of it is still running; not opening it');
+      ask(label + ' is being updated right now. Try again in a minute.\\n\\n' +
+        'If this keeps happening, run: claude-multiprofile doctor --fix', ['OK'], 'OK');
+      return 'missing';
+    }
     log('WARN', 'another update of this copy is still running; opening it as it is');
     return 'busy';
   }
@@ -512,7 +585,12 @@ function refreshLocked(clone, source, hue) {
     var interrupted = false;
     try { interrupted = recover(clone); }
     catch (e) { log('ERROR', 'could not clean up after an earlier update: ' + e.message); }
-    return refresh(clone, source, hue, interrupted, false);
+    // The launcher was built with the colour of its day; \`color\` may have
+    // changed it since, even while this click waited for the lock.
+    hue = hueNow(env('CMP_REGISTRY') || REGISTRY, env('CMP_CLONES') || CLONES, clone, hue);
+    var r = refresh(clone, source, hue, interrupted, false);
+    restoreTint(clone, hue);
+    return r;
   } finally {
     releaseLock(clone);
   }
@@ -527,7 +605,6 @@ function refreshLocked(clone, source, hue) {
 // it has been quit. A failure is not retried for the same Claude version for
 // an hour, so a copy that cannot be updated is not re-copied every check.
 
-var PROFILE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 var RETRY_FAILED_AFTER_MS = 60 * 60 * 1000;
 
 function readJson(p) {
@@ -546,7 +623,7 @@ function merge(a, b) {
   return o;
 }
 
-function sweepOne(p, clonesDir, prev, dry, now) {
+function sweepOne(p, clonesDir, prev, dry, now, registryPath) {
   var name = String(p.name);
   label = p.desktop.appPath ? String(p.desktop.appPath).replace(/\\/+$/, '').replace(/^.*\\//, '').replace(/\\.app$/, '') : 'Claude ' + name;
   var clone = clonesDir + '/Claude ' + name + '.app';
@@ -582,6 +659,9 @@ function sweepOne(p, clonesDir, prev, dry, now) {
   try {
     try { interrupted = recover(clone); }
     catch (e) { log('ERROR', 'could not clean up after an earlier update: ' + e.message); }
+    // Read at the start of the sweep, which may have been minutes ago;
+    // \`color\` waits for this lock, so what the registry says now is final.
+    hue = hueNow(registryPath, clonesDir, clone, hue);
     r = refresh(clone, source, hue, interrupted, true);
   } finally {
     releaseLock(clone);
@@ -620,7 +700,7 @@ function sweep(registryPath, clonesDir, statusPath) {
     // left alone, and never used as a key below.
     if (typeof p.name !== 'string' || !PROFILE_NAME.test(p.name)) { status.skipped.push(String(p.name)); return; }
     var r;
-    try { r = sweepOne(p, clonesDir, prevProfiles[p.name], dry, now); }
+    try { r = sweepOne(p, clonesDir, prevProfiles[p.name], dry, now, registryPath); }
     catch (e) { r = { state: 'failed', failedAt: now, message: e.message }; log('ERROR', 'unexpected: ' + e.message); }
     label = 'updater';
     r.checkedAt = now;
@@ -687,7 +767,9 @@ function run(argv) {
     }
     var r = dry ? refresh(clone, source, hue, false, false) : refreshLocked(clone, source, hue);
     if (dry) return 'not running: ' + r;
-    restoreTint(clone, hue);
+    // Never open a path that is not there: \`open\` would fail with an
+    // error that says nothing about why.
+    if (r === 'missing') return 'not opened';
   } catch (e) {
     log('ERROR', 'unexpected: ' + e.message + '; opening as is');
     if (dry) return 'error: ' + e.message;

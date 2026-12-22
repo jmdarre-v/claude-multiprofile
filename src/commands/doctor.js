@@ -77,6 +77,8 @@ import {
   parseRunningCopies,
   runningCopies,
   cloneIsRunning,
+  cloneLockHeld,
+  tryCloneLock,
 } from "../appclone.js";
 import { parseDockPaths, dockPinnedPaths, repointDockTiles, DOCK_BACKUP } from "../dock.js";
 import { resyncDenyRules, auditDenyRules, readProtectionEnabled } from "../permissions.js";
@@ -806,6 +808,15 @@ function checkLauncherColor(t, p, fix) {
   }
 }
 
+
+// A repair that found the copy locked by an update in progress. That is not
+// a problem: the update is doing the job, and the next doctor run looks again.
+function reportBusy(e) {
+  if (!e || e.code !== "CLONE_BUSY") return false;
+  info("  It is being updated right now, so it was left alone; run doctor again in a minute.");
+  return true;
+}
+
 function checkAppClones(t, reg, fix) {
   if (!isMac()) return;
   // Every Desktop profile wants its own clone now, not just coloured ones:
@@ -848,13 +859,22 @@ function checkAppClones(t, reg, fix) {
       refreshLauncher(p.desktop.appPath);
       ok(`  Repaired: ${p.name} now has its own copy, and its icon focuses instead of duplicating.`);
     } catch (e) {
-      err(`  Could not build the copy: ${e.message}`);
-      t.problems++;
+      if (!reportBusy(e)) {
+        err(`  Could not build the copy: ${e.message}`);
+        t.problems++;
+      }
     }
   }
 
   for (const p of clonesToVersionCheck(desktop)) {
     const clone = clonePathFor(p.name);
+    // A launcher or the background updater is working on it. What doctor
+    // would see now (a version, a colour, a folder beside it) is half-way,
+    // not wrong, and a repair would have to wait for the lock anyway.
+    if (cloneLockHeld(clone)) {
+      info(`${p.name}: its copy is being updated right now; doctor checks it again next time.`);
+      continue;
+    }
     const v = cloneVersions(clone, p.desktop.claudeAppPath);
     const state = cloneState(clone, p.desktop.claudeAppPath);
 
@@ -885,8 +905,10 @@ function checkAppClones(t, reg, fix) {
           });
           ok("  Repaired: copy rebuilt from the current Claude.app.");
         } catch (e) {
-          err(`  Could not rebuild the copy: ${e.message}`);
-          t.problems++;
+          if (!reportBusy(e)) {
+            err(`  Could not rebuild the copy: ${e.message}`);
+            t.problems++;
+          }
         }
         continue;
       }
@@ -947,8 +969,10 @@ function checkAppClones(t, reg, fix) {
           ok(`  Repaired: now ${want || "the standard icon"}. The Dock shows it from the next launch.`);
         }
       } catch (e) {
-        err(`  Could not change the colour: ${e.message}`);
-        t.problems++;
+        if (!reportBusy(e)) {
+          err(`  Could not change the colour: ${e.message}`);
+          t.problems++;
+        }
       }
       continue;
     }
@@ -979,8 +1003,10 @@ function checkAppClones(t, reg, fix) {
           ok(`  Repaired: ${p.desktop.color} re-applied. The Dock shows it from the next launch.`);
         }
       } catch (e) {
-        err(`  Could not re-apply the colour: ${e.message}`);
-        t.problems++;
+        if (!reportBusy(e)) {
+          err(`  Could not re-apply the colour: ${e.message}`);
+          t.problems++;
+        }
       }
     } else {
       info(`  Repair with ${command("claude-multiprofile doctor --fix")}`);
@@ -1255,10 +1281,17 @@ function checkManagedUpdates(t, reg, fix) {
     const clonePath = clonePathFor(p.name);
     const leftovers = refreshLeftovers(clonePath);
     const unfinished = unfinishedRefresh(path.basename(p.desktop.appPath, ".app"));
-    if (leftovers.length > 0 || unfinished) {
+    if ((leftovers.length > 0 || unfinished) && cloneLockHeld(clonePath)) {
+      // Not cut off: still running. Its folders are its work in progress.
+      info(`${p.name}: its copy is being updated right now.`);
+    } else if (leftovers.length > 0 || unfinished) {
       warn(`${p.name}: an update of its copy was cut off part-way${unfinished ? ` (${unfinished.message.replace(/^updating the copy /, "")}, at ${new Date(unfinished.at).toLocaleString()})` : ""}.`);
       if (leftovers.length > 0) info(`  It left ${leftovers.map((x) => path.basename(x)).join(" and ")} behind.`);
-      if (fix && !cloneIsRunning(clonePath)) {
+      // Under the copy's lock, like the launcher's own clean-up: an update
+      // that started since the check above is between its two moves, and
+      // these are its folders. None waits: one that is running cleans up.
+      const release = fix && !cloneIsRunning(clonePath) ? tryCloneLock(clonePath) : null;
+      if (release) {
         try {
           if (!fileExists(clonePath) && fileExists(clonePath + ".previous")) {
             fs.renameSync(clonePath + ".previous", clonePath);
@@ -1268,7 +1301,11 @@ function checkManagedUpdates(t, reg, fix) {
         } catch (e) {
           err(`  Could not clean up: ${e.message}`);
           t.problems++;
+        } finally {
+          release();
         }
+      } else if (fix && !cloneIsRunning(clonePath)) {
+        info("  An update of it started just now, and cleans this up itself.");
       } else if (fix) {
         info("  It is open now; its launcher cleans this up the next time you open it.");
       } else {

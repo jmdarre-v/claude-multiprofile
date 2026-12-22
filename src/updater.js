@@ -142,6 +142,10 @@ function domain() {
   return `gui/${process.getuid()}`;
 }
 
+function napMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
 export function defaultLaunchctl(args) {
   const r = spawnSync("/bin/launchctl", args, { encoding: "utf8" });
   return { status: r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
@@ -195,6 +199,9 @@ export function installAgent({
   writeHelper = installHelper,
   content,
   clonesDir = CLONE_PARENT,
+  sleep = napMs,
+  unloadTimeoutMs = 10 * 1000,
+  attempts = 5,
 } = {}) {
   // The agent runs the helper file; make sure it exists and is current.
   writeHelper();
@@ -208,13 +215,23 @@ export function installAgent({
   // bootstrap refuses a job that is already loaded, so unload first. That
   // failing just means it was not loaded.
   waitForUpdatesToFinish({ clonesDir });
-  launchctl(["bootout", `${domain()}/${AGENT_LABEL}`]);
-  const r = launchctl(["bootstrap", domain(), plistPath]);
-  if (r.status !== 0) {
-    throw new Error(
-      `launchctl could not load ${plistPath}: ${(r.stderr || r.stdout).trim() || `exit ${r.status}`}`
-    );
+  const target = `${domain()}/${AGENT_LABEL}`;
+  launchctl(["bootout", target]);
+  // bootout can return before launchd has finished removing the job (it
+  // waits for a running sweep to exit), and a bootstrap then fails with
+  // "5: Input/output error". So wait until launchd no longer knows it.
+  const deadline = Date.now() + unloadTimeoutMs;
+  while (launchctl(["print", target]).status === 0 && Date.now() < deadline) sleep(250);
+  // And retry a refusal a few times: the same delay, seen from the other side.
+  let r;
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) sleep(1000);
+    r = launchctl(["bootstrap", domain(), plistPath]);
+    if (r.status === 0) return;
   }
+  throw new Error(
+    `launchctl could not load ${plistPath}: ${(r.stderr || r.stdout).trim() || `exit ${r.status}`}`
+  );
 }
 
 // Unload and delete. Returns whether there was anything to remove. Profiles

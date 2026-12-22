@@ -2882,7 +2882,7 @@ test("updater: on, off and state go through launchctl and the plist, and nothing
   const clonesDir = path.join(root, "apps");
   installAgent({ plistPath, launchctl, writeHelper, content: "v1", clonesDir });
   assert.equal(helperWrites, 1, "the helper it runs is put in place first");
-  assert.deepEqual(calls, ["bootout", "bootstrap"], "unloaded first, so turning it on twice works");
+  assert.deepEqual(calls, ["bootout", "print", "bootstrap"], "unloaded first, so turning it on twice works");
   assert.equal(fs.readFileSync(plistPath, "utf8"), "v1");
   assert.equal(fs.readdirSync(path.dirname(plistPath)).length, 1, "no temp file left beside it");
   assert.deepEqual(agentState({ plistPath, launchctl, expected: "v1" }), { installed: true, loaded: true, current: true });
@@ -2893,7 +2893,7 @@ test("updater: on, off and state go through launchctl and the plist, and nothing
 
   // launchd refusing it is an error, not a silent success.
   assert.throws(
-    () => installAgent({ plistPath, writeHelper, content: "v3", clonesDir, launchctl: (a) => (a[0] === "bootstrap" ? { status: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" } : { status: 0 }) }),
+    () => installAgent({ plistPath, writeHelper, content: "v3", clonesDir, sleep: () => {}, unloadTimeoutMs: 0, launchctl: (a) => (a[0] === "bootstrap" ? { status: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" } : { status: a[0] === "print" ? 113 : 0 }) }),
     /could not load[\s\S]*Input\/output error/
   );
 
@@ -2929,30 +2929,104 @@ test("updater: each sweep outcome reads as a sentence", async () => {
   assert.equal(d(undefined).text, "not checked yet");
 });
 
-test("tryCloneLock: one holder at a time, and a dead holder's lock is taken over", async () => {
-  const { tryCloneLock, cloneLockIsStale, cloneLockPath, LOCK_STALE_MS } = await import("../src/appclone.js");
+test("parseElapsed: reads ps's elapsed time", async () => {
+  const { parseElapsed } = await import("../src/appclone.js");
+  assert.equal(parseElapsed("00:05"), 5);
+  assert.equal(parseElapsed("   12:34\n"), 754);
+  assert.equal(parseElapsed("01:02:03"), 3723);
+  assert.equal(parseElapsed("2-01:00:00"), 2 * 86400 + 3600);
+  assert.equal(parseElapsed(""), null);
+  assert.equal(parseElapsed("junk"), null);
+  assert.equal(parseElapsed("1:2:3:4"), null);
+});
+
+test("cloneLockIsStale: only an owner that is gone makes a lock stale, never age alone", async () => {
+  const { cloneLockIsStale } = await import("../src/appclone.js");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-lock-"));
+  const lock = path.join(root, "Claude w.app.lock");
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), "4242");
+  const made = fs.statSync(path.join(lock, "pid")).mtimeMs;
+  const day = 24 * 60 * 60 * 1000;
+
+  assert.equal(cloneLockIsStale(lock, { holder: () => null }), true, "no such process");
+  assert.equal(cloneLockIsStale(lock, { holder: () => ({ startMs: made - 60_000 }) }), false, "its owner is running");
+  assert.equal(cloneLockIsStale(lock, { holder: () => ({ startMs: made - 60_000 }), now: made + day }), false,
+    "however long it takes");
+  assert.equal(cloneLockIsStale(lock, { holder: () => ({ startMs: made + 60_000 }) }), true,
+    "the pid now belongs to a process started after the lock was made");
+  assert.equal(cloneLockIsStale(lock, { holder: () => ({ startMs: null }) }), false, "running, start unknown: kept");
+
+  fs.rmSync(path.join(lock, "pid"));
+  assert.equal(cloneLockIsStale(lock), false, "no pid, just made");
+  assert.equal(cloneLockIsStale(lock, { now: Date.now() + 60_000 }), true, "no pid, and old");
+  assert.equal(cloneLockIsStale(path.join(root, "none.lock")), false, "no lock is not a stale lock");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("tryCloneLock: one holder at a time, taken over only from an owner that is gone", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("uses ps");
+    return;
+  }
+  const { spawn, spawnSync } = await import("node:child_process");
+  const { tryCloneLock, cloneLockIsStale, cloneLockPath, clearStaleLock } = await import("../src/appclone.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-lock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const clone = path.join(root, "apps", "Claude w.app");
+  const lock = cloneLockPath(clone);
+  const pidOf = () => fs.readFileSync(path.join(lock, "pid"), "utf8");
+  const others = () => fs.readdirSync(path.dirname(lock)).filter((n) => n !== path.basename(lock));
+  const holdAs = (pid, { ageMs = 0 } = {}) => {
+    fs.rmSync(lock, { recursive: true, force: true });
+    fs.mkdirSync(lock, { recursive: true });
+    fs.writeFileSync(path.join(lock, "pid"), String(pid));
+    if (ageMs) {
+      const then = new Date(Date.now() - ageMs);
+      fs.utimesSync(path.join(lock, "pid"), then, then);
+      fs.utimesSync(lock, then, then);
+    }
+  };
 
   const release = tryCloneLock(clone);
   assert.ok(release, "free, so taken (and the copies folder made if missing)");
-  assert.equal(fs.readFileSync(path.join(cloneLockPath(clone), "pid"), "utf8"), String(process.pid));
+  assert.equal(pidOf(), String(process.pid), "with its pid in it from the start");
+  assert.deepEqual(others(), [], "nothing left beside it from making it");
   assert.equal(tryCloneLock(clone), null, "held by a live process, so refused");
   release();
-  assert.equal(fs.existsSync(cloneLockPath(clone)), false);
+  assert.equal(fs.existsSync(lock), false);
 
-  // A holder that died: its pid no longer runs.
-  fs.mkdirSync(cloneLockPath(clone));
-  fs.writeFileSync(path.join(cloneLockPath(clone), "pid"), "4242");
-  const lock = cloneLockPath(clone);
-  assert.equal(cloneLockIsStale(lock, { alive: () => true }), false);
-  assert.equal(cloneLockIsStale(lock, { alive: () => false }), true);
-  assert.equal(cloneLockIsStale(lock, { alive: () => true, now: Date.now() + LOCK_STALE_MS + 1000 }), true, "too old to be a real update, whoever holds it");
-  fs.rmSync(path.join(lock, "pid"));
-  assert.equal(cloneLockIsStale(lock, { alive: () => true }), false, "just made, pid not written yet");
-  assert.equal(cloneLockIsStale(lock, { alive: () => true, now: Date.now() + 60 * 1000 }), true, "never got a pid");
-  assert.equal(cloneLockIsStale(path.join(root, "none.lock")), false, "no lock is not a stale lock");
-  fs.rmSync(root, { recursive: true, force: true });
+  // A live owner keeps its lock at any age: this process, as seen a day on.
+  holdAs(process.pid);
+  assert.equal(cloneLockIsStale(lock, { now: Date.now() + 24 * 60 * 60 * 1000 }), false);
+  assert.equal(tryCloneLock(clone), null);
+
+  // An owner that died: taken over.
+  holdAs(spawnSync("/usr/bin/true").pid);
+  const r2 = tryCloneLock(clone);
+  assert.ok(r2, "a dead owner's lock is taken over");
+  assert.equal(pidOf(), String(process.pid));
+  assert.deepEqual(others(), [], "the old lock is gone, not set aside");
+  r2();
+
+  // Its pid since reused by a process that started after the lock was made.
+  const reuser = spawn("/bin/sleep", ["30"]);
+  t.after(() => reuser.kill());
+  holdAs(reuser.pid, { ageMs: 60 * 60 * 1000 });
+  const r3 = tryCloneLock(clone);
+  assert.ok(r3, "a reused pid does not keep a lock alive");
+  r3();
+
+  // Two processes that both judged a lock stale: the second one to act finds
+  // the first one's fresh lock in its place. It must put it back, not delete it.
+  holdAs(process.pid);
+  assert.equal(clearStaleLock(lock), false, "a live lock is not cleared");
+  assert.equal(pidOf(), String(process.pid), "it is back where it was, with its owner");
+  assert.deepEqual(others(), [], "and nothing left beside it");
+  holdAs(spawnSync("/usr/bin/true").pid);
+  assert.equal(clearStaleLock(lock), true);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(clearStaleLock(lock), true, "already gone counts as cleared");
 });
 
 test("ensureColoredClone: refuses to rebuild a copy another process is updating", async (t) => {
@@ -3207,7 +3281,7 @@ test("sweep and launcher: one update of a copy at a time", async (t) => {
   const dead = spawnSync("/usr/bin/true").pid;
   fs.writeFileSync(path.join(lock, "pid"), String(dead));
   assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.0/);
-  assert.match(s.log(), /left its lock behind; taking it over/);
+  assert.match(s.log(), /left its lock behind; took it over/);
   assert.deepEqual(s.leftovers("work"), [], "and released afterwards");
 });
 
@@ -3330,4 +3404,220 @@ test("launcher that gives up waiting marks the lock, and the sweep backs off its
   execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, "", path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
     { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LOCK_WAIT: "0.3" } });
   assert.equal(fs.existsSync(path.join(lock, "opened")), true, "the holder is told the copy is being opened");
+});
+
+// ---------------------------------------------------------------------------
+// #34 review: the races between the sweep, the launchers and other commands
+// ---------------------------------------------------------------------------
+
+test("updater on: waits for launchd to finish unloading, and retries a refused load", async () => {
+  const { installAgent } = await import("../src/updater.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-agent-"));
+  const plistPath = path.join(root, "LaunchAgents", "agent.plist");
+  // bootout returns while launchd is still removing the job: print keeps
+  // finding it twice, and the first bootstrap is refused as it is in a real
+  // mid-sweep reload.
+  const calls = [];
+  let lingering = 2;
+  let refusals = 1;
+  const launchctl = (args) => {
+    calls.push(args[0]);
+    if (args[0] === "print") return { status: lingering-- > 0 ? 0 : 113, stdout: "", stderr: "" };
+    if (args[0] === "bootstrap" && refusals-- > 0) return { status: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" };
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const naps = [];
+  installAgent({ plistPath, launchctl, writeHelper: () => {}, content: "v1", clonesDir: path.join(root, "apps"), sleep: (ms) => naps.push(ms) });
+  assert.deepEqual(calls, ["bootout", "print", "print", "print", "bootstrap", "bootstrap"]);
+  assert.equal(naps.length, 3, "a pause between each look and before the retry");
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("repaintClone: waits for an update of the copy, and says so if it lasts", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-repaint-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const clone = path.join(root, "Claude w.app");
+  fs.mkdirSync(path.join(clone, "Contents"), { recursive: true });
+  fs.mkdirSync(clone + ".lock");
+  fs.writeFileSync(path.join(clone + ".lock", "pid"), String(process.pid));
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { repaintClone } from ${JSON.stringify(path.resolve("src/appclone.js"))};
+    try { repaintClone(${JSON.stringify(clone)}, "teal", { timeoutMs: 300 }); console.log("painted"); }
+    catch (e) { console.log(String(e.code) + " " + e.message); }
+  `], { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "" } }).trim();
+  assert.match(out, /^CLONE_BUSY .*being updated right now/);
+  assert.equal(fs.existsSync(clone + ".refreshing"), false, "nothing was built beside it");
+});
+
+test("launch helper: the same lock rules as Node, and a takeover never deletes a live lock", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { spawn, spawnSync, execFileSync } = await import("node:child_process");
+  const { parseElapsed } = await import("../src/appclone.js");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  s.profiles([s.desktop("work", source)]);
+  const lock = s.copyOf("work") + ".lock";
+  const holdAs = (pid, ageSeconds = 0) => {
+    fs.rmSync(lock, { recursive: true, force: true });
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, "pid"), String(pid));
+    if (ageSeconds) {
+      const then = new Date(Date.now() - ageSeconds * 1000);
+      fs.utimesSync(path.join(lock, "pid"), then, then);
+    }
+  };
+  const besideLock = () => fs.readdirSync(s.apps).filter((n) => n.startsWith("Claude work.app.lock."));
+
+  // A live owner keeps its lock at any age (the old rule took over after ten
+  // minutes). launchd, pid 1, has been running since boot: make the lock
+  // older than the old limit but younger than launchd.
+  const up = parseElapsed(execFileSync("/bin/ps", ["-o", "etime=", "-p", "1"], { encoding: "utf8" }));
+  if (up > 11 * 60) {
+    s.app(s.copyOf("work"), "1.0.0");
+    holdAs(1, Math.min(up - 30, 60 * 60));
+    assert.match(s.sweep(), /work: busy/);
+    assert.equal(s.versionOf(s.copyOf("work")), "1.0.0");
+    assert.equal(fs.readFileSync(path.join(lock, "pid"), "utf8"), "1", "left with its owner");
+  }
+
+  // A reused pid: the process that has it now started after the lock.
+  const reuser = spawn("/bin/sleep", ["30"]);
+  t.after(() => reuser.kill());
+  s.app(s.copyOf("work"), "1.0.0");
+  holdAs(reuser.pid, 60 * 60);
+  assert.match(s.sweep(), /work: updated 1\.0\.0 -> 2\.0\.0/);
+  assert.deepEqual(s.leftovers("work"), []);
+  assert.deepEqual(besideLock(), [], "neither the set-aside lock nor a half-made one is left");
+
+  // A dead owner, for the launcher: taken over, and the copy updated.
+  s.app(s.copyOf("work"), "1.0.0");
+  holdAs(spawnSync("/usr/bin/true").pid);
+  execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, "", path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LAUNCH_ASSUME: "leave" } });
+  assert.equal(s.versionOf(s.copyOf("work")), "2.0.0");
+  assert.deepEqual(s.leftovers("work"), []);
+  assert.deepEqual(besideLock(), []);
+});
+
+test("launch helper: a launcher that cannot get the lock never opens a copy that is not there", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { execFileSync } = await import("node:child_process");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0");
+  // An update holds the lock and is between its two moves: the copy is at
+  // .previous, nothing is at its own path.
+  s.app(s.copyOf("work") + ".previous", "1.0.0");
+  const lock = s.copyOf("work") + ".lock";
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+  const launch = () => execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, "", path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LOCK_WAIT: "0.3", CMP_LAUNCH_ASSUME: "leave" } }).trim();
+
+  assert.equal(launch(), "not opened");
+  assert.match(s.log(), /not opening it/);
+  assert.equal(fs.existsSync(s.copyOf("work")), false, "the holder's folders are the holder's to move");
+  assert.equal(s.versionOf(s.copyOf("work") + ".previous"), "1.0.0");
+
+  // Once the holder is gone, the next click recovers the copy and opens it.
+  fs.rmSync(lock, { recursive: true });
+  assert.equal(launch(), "opened");
+  assert.equal(fs.existsSync(s.copyOf("work")), true);
+  assert.match(s.log(), /put the previous copy back/);
+});
+
+test("launch helper: an update builds with the colour the registry has once it holds the lock", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("osascript is macOS only");
+    return;
+  }
+  const { execFileSync } = await import("node:child_process");
+  const { hasCustomIcon, shownColor, COLORS } = await import("../src/appclone.js");
+  const { HELPER_JS } = await import("../src/launchhelper.js");
+  const s = await sweepSandbox(t);
+  const source = s.app(path.join(s.root, "Claude.app"), "2.0.0", { icon: true });
+  const registry = path.join(s.root, "profiles.json");
+  const launch = (hue) => execFileSync("/usr/bin/osascript", ["-l", "JavaScript", s.helper, s.copyOf("work"), source, hue, path.join(s.root, "data"), "Claude WORK", "-a", s.copyOf("work")],
+    { encoding: "utf8", env: { ...process.env, CMP_LAUNCH_LOG: path.join(s.root, "launch.log"), CMP_LAUNCH_ASSUME: "leave", CMP_REGISTRY: registry, CMP_CLONES: s.apps } }).trim();
+
+  // Built with no colour; `color work teal` ran since.
+  s.app(s.copyOf("work"), "1.0.0", { icon: true });
+  s.profiles([s.desktop("work", source, { color: "teal" })]);
+  launch("");
+  assert.equal(s.versionOf(s.copyOf("work")), "2.0.0");
+  assert.equal(shownColor(s.copyOf("work")), "teal", "the registry's colour, not the launcher's");
+
+  // Built with pink; `color work none` ran since.
+  s.app(path.join(s.root, "Claude.app"), "3.0.0", { icon: true });
+  s.profiles([s.desktop("work", source, { color: null })]);
+  launch(String(COLORS.pink));
+  assert.equal(s.versionOf(s.copyOf("work")), "3.0.0");
+  assert.equal(hasCustomIcon(s.copyOf("work")), false);
+
+  // The sweep reads it the same way, after taking the lock, not at its start.
+  const sweepOne = HELPER_JS.slice(HELPER_JS.indexOf("function sweepOne("), HELPER_JS.indexOf("function sweep("));
+  const locked = sweepOne.indexOf("takeLock(clone, 0)");
+  assert.ok(locked > 0 && sweepOne.indexOf("hue = hueNow(registryPath, clonesDir, clone, hue)") > locked);
+});
+
+test("doctor: a copy being updated right now is not reported or cleaned up as a cut-off update", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("Desktop profiles are macOS only");
+    return;
+  }
+  const { execFileSync, spawnSync } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cmp-doclock-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const cfg = path.join(root, "config");
+  const appSupport = path.join(home, "Library", "Application Support");
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: cfg, NO_COLOR: "1" };
+  const claude = (dir, version) => {
+    fs.mkdirSync(path.join(dir, "Contents", "Resources"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "Contents", "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.anthropic.claudefordesktop</string><key>CFBundleShortVersionString</key><string>${version}</string></dict></plist>`);
+  };
+  const source = path.join(root, "Source.app");
+  claude(source, "2.0.0");
+  const clone = path.join(appSupport, "claude-multiprofile", "apps", "Claude work.app");
+  claude(clone, "2.0.0");
+  const dataDir = path.join(appSupport, "Claude-WORK");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const appPath = path.join(home, "Applications", "Claude WORK.app");
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { compileApp } from ${JSON.stringify(path.resolve("src/desktop.js"))};
+    compileApp(${JSON.stringify({ name: "work", dataDir, appPath, claudeAppPath: clone, dedicatedBundle: true, sourceAppPath: source, color: null })});
+  `], { env });
+  fs.mkdirSync(path.join(cfg, "claude-multiprofile"), { recursive: true });
+  fs.writeFileSync(path.join(cfg, "claude-multiprofile", "profiles.json"), JSON.stringify({
+    version: 1, profiles: [{ name: "work", type: "desktop", code: null, desktop: { dataDir, appPath, claudeAppPath: source, color: null } }],
+  }));
+  const doctor = (...args) => spawnSync(process.execPath, [path.resolve("bin/claude-multiprofile.js"), "doctor", ...args], { encoding: "utf8", env, timeout: 120_000 }).stdout;
+
+  // An update in progress: its half-made copy beside the real one, its lock
+  // held by a live process (this one).
+  claude(clone + ".refreshing", "3.0.0");
+  const lock = clone + ".lock";
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, "pid"), String(process.pid));
+  let out = doctor();
+  assert.match(out, /work: its copy is being updated right now/);
+  assert.doesNotMatch(out, /cut off part-way/);
+  doctor("--fix");
+  assert.equal(fs.existsSync(clone + ".refreshing"), true, "--fix leaves an update in progress alone");
+  assert.equal(fs.readFileSync(path.join(lock, "pid"), "utf8"), String(process.pid));
+
+  // The same folders with no one updating: a cut-off update, cleaned up.
+  fs.rmSync(lock, { recursive: true });
+  out = doctor();
+  assert.match(out, /work: an update of its copy was cut off part-way/);
+  doctor("--fix");
+  assert.equal(fs.existsSync(clone + ".refreshing"), false);
+  assert.equal(fs.existsSync(lock), false, "and the lock it took is released");
 });
