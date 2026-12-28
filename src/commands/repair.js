@@ -17,6 +17,7 @@
 // We don't try to detect WHEN this is needed; we just make the fix one
 // command away. Running it on a healthy profile is harmless.
 
+import { requireLauncher } from "../util.js";
 import { execFileSync } from "node:child_process";
 import { select } from "@inquirer/prompts";
 import { findProfile, getRegistry } from "../registry.js";
@@ -83,6 +84,7 @@ export async function repair(args) {
   }
 
   const profile = findProfile(name);
+  requireLauncher(profile);
   if (!profile) {
     err(`Profile "${name}" not found.`);
     info(`Run ${command("claude-multiprofile list")} to see configured profiles.`);

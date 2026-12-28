@@ -104,7 +104,27 @@ Launchers built before v0.1.12 keep their old launch line. Run `claude-multiprof
 
 Desktop's MCP connectors live in `claude_desktop_config.json` **inside** the data folder, which is why a brand-new profile opens with none of the ones you had configured. When your default profile has some, `add` asks whether to copy them, and says that their settings come along as they are, including any API keys or tokens, which belong to your default account. The copy only adds: it never replaces a connector the profile already has, keeps every other key in the file (`preferences` included), and leaves a file that does not parse alone. Later, `doctor` shows which of your default profile's connectors a profile doesn't have, and `claude-multiprofile extensions` copies the ones you pick. Nothing is copied without asking, `upgrade` included.
 
-### Keeping a profile in the Dock
+### One Dock icon per profile (experimental, macOS)
+
+For an existing profile with both Desktop and Code, quit that profile and run
+
+```bash
+claude-multiprofile single-icon work --dry-run
+claude-multiprofile single-icon work
+```
+
+Open the app printed by the command. That same app owns the running window and the Dock pin. Existing launcher and copy pins move to it once, which may restart the Dock. If neither was pinned, drag the printed app to the Dock. No watcher runs. The original launcher and clone stay on disk for rollback. Avoid opening those while using this mode.
+
+The command verifies a staged copy of the Anthropic app, gives it a unique bundle ID, adds a startup file to its Electron archive, updates archive integrity metadata and signs the copy locally. The original Claude installation stays unchanged. The new app uses the existing Desktop data folder, Code config and optional GitHub CLI directory. It embeds absolute paths, so keep it on this Mac. Allow space for an extra copy and a temporary build.
+
+- Signing defaults to ad hoc. Pass `--identity "Your signing identity"` to use an existing local signing identity. Rebuilds remember that choice. macOS may request Keychain or privacy access again. Features that require Anthropic's entitlements may be unavailable.
+- **Updates are manual in this mode.** Keep profile self-updates off. After updating the original Claude, quit the profile and rerun `claude-multiprofile single-icon work`. The command preserves the bundle directory on rebuild. `doctor` reports version drift. A future Electron format may require changes to the builder.
+- To return to the default launcher or before renaming, recolouring, repairing, linking or removing a profile, quit it and run `claude-multiprofile single-icon work --restore`. This removes the standalone copy and leaves the profile data in place.
+- Use `--yes` to skip confirmation. The dry run checks profile prerequisites without building or signing.
+
+The builder adapts the self-mode startup and signing approach from [claude-desktop-profiles](https://github.com/serhii-chernenko/claude-desktop-profiles) under its [MIT license](src/standalone/LICENSE). Everything needed ships in this package.
+
+### Keeping a profile in the Dock (default launcher mode)
 
 Drag the **launcher** from `~/Applications` into the Dock. Do not drag the Claude window's tile down while the profile is running.
 
@@ -543,7 +563,7 @@ The one direct npm dependency is `@inquirer/prompts`, the interactive-prompt lib
 
 ## Contributing
 
-Issues and PRs welcome. The codebase is small and aggressively commented, so it should be easy to navigate. Run the tests with `npm test`.
+Issues and PRs welcome. The codebase is small and aggressively commented, so it should be easy to navigate. Run the tests with `npm test`. On macOS with Claude installed in /Applications, `node test/single-icon-smoke.js` exercises build, rebuild and restore in a temporary home without opening Claude.
 
 ## License
 

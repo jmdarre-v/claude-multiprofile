@@ -12,6 +12,7 @@
 // the default section, an empty registry just says "nothing here" and
 // can feel like the tool is broken.
 
+import { desktopApp } from "../util.js";
 import { getRegistry, registryLocation, registryHealth } from "../registry.js";
 import { detectDefaults } from "../detect.js";
 import { resolveClaude } from "../claudebin.js";
@@ -81,7 +82,7 @@ export async function list() {
     console.log(`  ${pathStr(p.name)} (${p.type})`);
     if (p.desktop) {
       console.log(`    Desktop data:    ${tildify(p.desktop.dataDir)}`);
-      console.log(`    Desktop launcher: ${tildify(p.desktop.appPath)}`);
+      console.log(`    Desktop launcher: ${tildify(desktopApp(p))}`);
     }
     if (p.code) {
       console.log(`    Code config:     ${tildify(p.code.configDir)}`);

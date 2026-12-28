@@ -19,6 +19,7 @@
 // doctor is read-only by default. `--fix` repairs the things that are safe to
 // repair automatically (currently: deny-rule drift).
 
+import { desktopApp } from "../util.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -1314,7 +1315,7 @@ export { parseDockPaths };
 function checkDesktopLaunchPath(t, reg, fix) {
   if (!isMac()) return;
   const withCopies = reg.profiles.filter(
-    (p) => p.desktop && p.desktop.appPath && fileExists(clonePathFor(p.name))
+    (p) => p.desktop && p.desktop.appPath && (p.desktop.singleIcon || fileExists(clonePathFor(p.name)))
   );
   if (withCopies.length === 0) return;
 
@@ -1326,6 +1327,17 @@ function checkDesktopLaunchPath(t, reg, fix) {
 
   for (const p of withCopies) {
     const copyPath = clonePathFor(p.name);
+
+    if (p.desktop.singleIcon) {
+      const app = desktopApp(p);
+      const state = cloneState(app, p.desktop.claudeAppPath);
+      if (state !== "current" || [copyPath, p.desktop.appPath].some(file => pinned?.includes(file))) {
+        flagged = true;
+        warn(`${p.name}: single-icon app is ${state}. Check pins and run claude-multiprofile single-icon ${p.name}`);
+        t.warnings++;
+      }
+      continue;
+    }
 
     for (const proc of runningCopies(copyPath)) {
       if (proc.command.includes("--user-data-dir=")) continue;

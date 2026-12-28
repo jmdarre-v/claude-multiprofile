@@ -2556,6 +2556,13 @@ test("repointDockTiles: the copy's tile opens the launcher, in place, and every 
   load([launcher, copy]);
   assert.equal(repointDockTiles([{ copy, launcher }], opts), 1);
   assert.deepEqual(dockPinnedPaths(domain), [launcher]);
+
+  // A single-icon app replaces both old pins with one tile.
+  const standalone = root + "/Standalone.app";
+  load([launcher, "/Applications/Notes.app", copy]);
+  assert.equal(repointDockTiles([{ copy: launcher, launcher: standalone },
+    { copy, launcher: standalone }], opts), 2);
+  assert.deepEqual(dockPinnedPaths(domain), [standalone, "/Applications/Notes.app"]);
 });
 
 test("launch helper: puts back a colour that a self-update removed, though the version is current", async (t) => {
@@ -2792,4 +2799,53 @@ test("doctor: finds a copy or launcher in another colour than the one set, --fix
   assert.equal(launcherHue(pastedHue.appPath), String(COLORS.teal));
   [pastedOn, pastedHue].forEach((p, i) => assert.ok(before[i].equals(ownIcon(p.appPath)), "a pasted icon stays"));
   assert.doesNotMatch(doctor(), /⚠/, "nothing left to report");
+});
+
+test("single-icon: a direct launch selects the profile before loading Claude", async () => {
+  const { startup } = await import("../src/standalone/archive.js");
+  const { runInNewContext } = await import("node:vm");
+  const dirs = { dataDir: "/Users/O'Brien/a b", configDir: "/code", ghConfigDir: "/gh" };
+  const env = { CLAUDE_CONFIG_DIR: "/other", GH_CONFIG_DIR: "/other" };
+  const paths = {};
+  const app = {
+    setPath(key, value) { paths[key] = value; },
+    commandLine: { appendSwitch(key, value) { paths[key] = value; } },
+  };
+  let loaded = false;
+  const modules = {
+    electron: { app }, "node:path": path,
+    "node:module": { _load(main) {
+      assert.equal(main, "/app/main.js");
+      assert.equal(paths.userData, dirs.dataDir);
+      assert.equal(paths.sessionData, dirs.dataDir);
+      assert.equal(paths["user-data-dir"], dirs.dataDir);
+      assert.equal(env.CLAUDE_CONFIG_DIR, dirs.configDir);
+      assert.equal(env.GH_CONFIG_DIR, dirs.ghConfigDir);
+      assert.equal(app.isDefaultProtocolClient("claude"), false);
+      loaded = true;
+    } },
+  };
+  runInNewContext(startup(dirs, "main.js"), {
+    require: key => modules[key], __dirname: "/app", process: { env },
+  });
+  assert(loaded);
+});
+
+test("single-icon: reject a damaged archive or an unknown integrity format", async () => {
+  const { packageProfile, updateManifest } = await import("../src/standalone/archive.js");
+  assert.throws(() => packageProfile(Buffer.alloc(16), "invalid", {}), /ASAR header/);
+  const marker = Buffer.from("AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A");
+  const bytes = Buffer.concat([marker, Buffer.from([1, 2]), Buffer.alloc(32)]);
+  assert.throws(() => updateManifest(bytes, {}, ""), /integrity manifest/);
+});
+
+test("single-icon: launcher operations require restore, unsafe names rejected", async () => {
+  const { desktopApp, requireLauncher, standalonePath } = await import("../src/util.js");
+  const p = { name: "work", desktop: { appPath: "/launcher" } };
+  assert.equal(desktopApp(p), "/launcher");
+  requireLauncher(p);
+  p.desktop.singleIcon = { identity: "-" };
+  assert.equal(desktopApp(p), standalonePath("work"));
+  assert.throws(() => requireLauncher(p), /--restore/);
+  assert.throws(() => standalonePath("../work"), /Invalid profile/);
 });

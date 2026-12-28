@@ -5,6 +5,7 @@
 // config. Useful after a machine migration, after manually mucking with
 // your .zshrc, or just to confirm a fresh install is healthy.
 
+import { desktopApp } from "../util.js";
 import { getRegistry, registryLocation, registryHealth } from "../registry.js";
 import { detectDefaults } from "../detect.js";
 import { resolveClaude } from "../claudebin.js";
@@ -103,7 +104,7 @@ export async function status() {
 
     if (p.desktop) {
       const dataOk = fileExists(p.desktop.dataDir);
-      const appOk = fileExists(p.desktop.appPath);
+      const appOk = fileExists(desktopApp(p));
       const claudeOk = fileExists(p.desktop.claudeAppPath);
 
       console.log(
@@ -112,7 +113,7 @@ export async function status() {
       if (!dataOk) issues++;
 
       console.log(
-        `    ${appOk ? "✓" : "✗"} Launcher app: ${tildify(p.desktop.appPath)}`
+        `    ${appOk ? "✓" : "✗"} Launcher app: ${tildify(desktopApp(p))}`
       );
       if (!appOk) issues++;
 

@@ -10,6 +10,7 @@
 // Changing only the icons would look right until the next update, when the
 // helper put the old colour back from (4).
 
+import { requireLauncher } from "../util.js";
 import { select } from "@inquirer/prompts";
 import { getRegistry, findProfile, replaceProfile } from "../registry.js";
 import {
@@ -67,6 +68,7 @@ export async function color(args) {
   }
 
   const profile = findProfile(name);
+  requireLauncher(profile);
   if (!profile || !profile.desktop) {
     err(`No Desktop profile called "${name}".`);
     process.exit(1);
