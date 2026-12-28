@@ -6,6 +6,7 @@
 // and the registry entry. That way if the user changes their mind, their
 // chats and settings are recoverable.
 
+import { requireLauncher } from "../util.js";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { select, confirm } from "@inquirer/prompts";
@@ -56,6 +57,7 @@ export async function remove(args) {
   }
 
   const profile = reg.profiles.find((p) => p.name === target);
+  requireLauncher(profile);
   if (!profile) {
     warn(`Profile "${target}" not found. Run \`claude-multiprofile list\` to see options.`);
     return;

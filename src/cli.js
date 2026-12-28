@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { select } from "@inquirer/prompts";
+import { singleIcon } from "./commands/single-icon.js";
 import { add } from "./commands/add.js";
 import { doctor } from "./commands/doctor.js";
 import { extensions } from "./commands/extensions.js";
@@ -54,6 +55,8 @@ COMMANDS
                          (interactive if no name given; fixes Dock icons that
                          stop responding to double-click)
   remove [name]          Remove a profile (interactive if no name given)
+  single-icon <name>     Build a locally signed, directly pinnable profile app
+                         [--identity <name> | --restore] [--dry-run] [--yes]
   self-update [name] [on|off]
                          Whether a profile's copy of Claude updates itself
                          (off by default: its launcher keeps it current)
@@ -160,7 +163,7 @@ export async function run(argv) {
 
   if (argv[0]) remindIfFixesPending(cmd);
 
-  const handlers = { add, list, status, doctor, extensions, rename, repair, remove, upgrade, "self-update": selfUpdate, color, colour: color };
+  const handlers = { "single-icon": singleIcon, add, list, status, doctor, extensions, rename, repair, remove, upgrade, "self-update": selfUpdate, color, colour: color };
   const handler = handlers[cmd];
   if (!handler) {
     err(`Unknown command: ${cmd}`);

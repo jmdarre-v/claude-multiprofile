@@ -9,11 +9,13 @@
 //                      default account and removes its colour, which is why
 //                      this is not the default.
 
+import { requireLauncher } from "../util.js";
 import { getRegistry, findProfile, replaceProfile } from "../registry.js";
 import { updateBlockState, blockUpdates, unblockUpdates, wantsUpdateBlock } from "../updates.js";
 import { header, ok, warn, err, info, command, pathStr } from "../util.js";
 
 function describe(p) {
+  if (p.desktop.singleIcon) return "single-icon mode. Rebuild after Claude updates.";
   const s = updateBlockState(p.desktop.dataDir);
   if (!wantsUpdateBlock(p)) return "on: Claude updates this copy itself";
   if (s.state === "blocked") return "off: its launcher keeps it current";
@@ -54,6 +56,7 @@ export async function selfUpdate(args) {
     process.exit(1);
   }
 
+  requireLauncher(profile);
   if (choice === "on") {
     unblockUpdates(profile.desktop.dataDir);
     replaceProfile(profile.name, { ...profile, desktop: { ...profile.desktop, selfUpdate: true } });

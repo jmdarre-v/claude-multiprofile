@@ -11,6 +11,7 @@
 //   2. Profile name + per-target configuration questions
 //   3. Confirmation, execution, and printed next steps
 
+import { requireLauncher } from "../util.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -229,6 +230,7 @@ export async function add() {
   // sessions quietly run against the shared ~/.claude.
 
   const existing = findProfile(name);
+  requireLauncher(existing);
   if (existing) {
     const missing = missingTargets(existing, { wantsDesktop, wantsCode });
     if (missing.length === 0) return enableGhForProfile(existing);

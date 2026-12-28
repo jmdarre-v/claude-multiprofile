@@ -26,6 +26,7 @@
 // Desktop profiles are unaffected, since their auth lives inside the data folder
 // we're moving, so it travels with them.
 
+import { requireLauncher } from "../util.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -140,6 +141,7 @@ export async function rename(args = []) {
   }
 
   const profile = findProfile(oldName);
+  requireLauncher(profile);
   if (!profile) {
     err(`Profile "${oldName}" not found.`);
     info(`Run ${command("claude-multiprofile list")} to see configured profiles.`);

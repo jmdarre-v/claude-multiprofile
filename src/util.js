@@ -172,6 +172,21 @@ export function sanitizeName(name) {
     .replace(/-{2,}/g, "-");
 }
 
+export function standalonePath(name) {
+  if (!name || name !== sanitizeName(name)) throw new Error("Invalid profile name.");
+  return path.join(HOME, "Library/Application Support/claude-multiprofile/standalone", `Claude ${titleCase(name)}.app`);
+}
+
+export function desktopApp(profile) {
+  return profile.desktop.singleIcon ? standalonePath(profile.name) : profile.desktop.appPath;
+}
+
+export function requireLauncher(profile) {
+  if (profile?.desktop?.singleIcon) {
+    throw new Error(`First run claude-multiprofile single-icon ${profile.name} --restore`);
+  }
+}
+
 // Print how to actually start a profile.
 //
 // This exists because the display paths and the command you type disagree in
@@ -190,7 +205,7 @@ export function printLaunchHints(profile) {
     // NOTE: do NOT tildify here. A quoted "~" does not expand in zsh/bash,
     // so `open "~/Applications/..."` fails with "file .../~/Applications/...
     // does not exist". The absolute path in double quotes always pastes cleanly.
-    lines.push([`open "${profile.desktop.appPath}"`, "Claude Desktop"]);
+    lines.push([`open "${desktopApp(profile)}"`, "Claude Desktop"]);
   }
   if (lines.length === 0) return;
 
